@@ -9,12 +9,15 @@ interface AudioDevice {
 interface AudioStream {
   close(): Promise<void>
 }
-interface Microphone {
-  getDevices(option: { direction: string }): AudioDevice[]
-  getDefaultOutputDevice(): AudioDevice
+type LinuxAudioHost = "pipewire" | "pulseaudio"
+type AudioHostOptions = { hostId: LinuxAudioHost }
+
+interface AudioBackend {
+  getDevices(option: { direction: "input" }): AudioDevice[]
+  getDefaultOutputDevice(option?: AudioHostOptions): AudioDevice | null
   getDefaultOutputConfig(id: string): { sampleRate: number; channels: number }
   createOutputStream(option: unknown): Promise<{ readonly bufferedFrames: number; write(data: Float32Array): boolean; play(): void; close(): Promise<void> }>
-  getDefaultInputDevice(): AudioDevice
+  getDefaultInputDevice(option?: AudioHostOptions): AudioDevice | null
   getDefaultInputConfig(id: string): { sampleRate: number; channels: number }
   createInputStream(option: {
     deviceId: string
@@ -24,6 +27,12 @@ interface Microphone {
     onData(data: Float32Array): void
     onError(error: Error & { code?: string }): void
   }): Promise<AudioStream>
+}
+interface SoundOutput {
+  deviceId: string
+  config: { sampleRate: number; channels: number }
+  stream: Awaited<ReturnType<AudioBackend["createOutputStream"]>>
+  playing: boolean
 }
 interface Stream {
   acceptWaveform(wave: { samples: Float32Array; sampleRate: number }): void
@@ -55,7 +64,7 @@ interface Request {
 }
 const requireRuntime = createRequire(join(process.env.DICTATION_RUNTIME!, "entry.js"))
 const sherpa = requireRuntime("sherpa-onnx-node") as Sherpa
-const cpal = (requireRuntime("node-cpal") as { convenience: Microphone }).convenience
+const cpal = (requireRuntime("node-cpal") as { convenience: AudioBackend }).convenience
 let resampler: { resample(samples: Float32Array, flush?: boolean): Float32Array } | undefined
 let audio: AudioStream | undefined
 let audioDevice = ""
@@ -78,7 +87,7 @@ let sampleCount = 0
 let levelTime = 0
 let playSound = false
 let captureGap = false
-let soundOutput: { deviceId: string; config: { sampleRate: number; channels: number }; stream: Awaited<ReturnType<Microphone["createOutputStream"]>>; playing: boolean } | undefined
+let soundOutput: SoundOutput | undefined
 let soundTasks = Promise.resolve()
 let soundIdle: NodeJS.Timeout | undefined
 let recordingTrace: { id: string; startedAt: number } | undefined
@@ -201,21 +210,20 @@ async function finishPipeline(): Promise<{ text: string }> {
   return { text: transcript.join(" ") }
 }
 
-async function openMicrophoneOnce(deviceId = ""): Promise<boolean> {
-  const device = deviceId ? cpal.getDevices({ direction: "input" }).find(d => d.deviceId === deviceId) : cpal.getDefaultInputDevice()
-  if (!device) throw new Error("Selected microphone is unavailable")
-  if (audio && audioDevice === device.deviceId && !inputError && Date.now() - lastInputAt < 2000) return true
+// Reuse a healthy stream only when it belongs to the newly resolved input device.
+async function openInputStream(backend: AudioBackend, deviceId: string): Promise<boolean> {
+  if (audio && audioDevice === deviceId && !inputError && Date.now() - lastInputAt < 2000) return true
   const generation = ++inputGeneration
   if (audio) await audio.close()
   audio = undefined
   recentAudio = []
   recentSamples = 0
   inputError = undefined
-  const config = cpal.getDefaultInputConfig(device.deviceId)
+  const config = backend.getDefaultInputConfig(deviceId)
   resampler = new sherpa.LinearResampler(config.sampleRate, 16000)
   let receivedAudio = false, ignoredInitialXrun = false
-  audio = await cpal.createInputStream({
-    deviceId: device.deviceId,
+  audio = await backend.createInputStream({
+    deviceId,
     config: { ...config, sampleFormat: "f32" },
     autoStart: true,
     queueCapacityBuffers: 128,
@@ -269,10 +277,37 @@ async function openMicrophoneOnce(deviceId = ""): Promise<boolean> {
       else emit("warning", `Microphone unavailable: ${error.message}`)
     }
   })
-  audioDevice = device.deviceId
+  audioDevice = deviceId
   if (!receivedAudio) lastInputAt = Date.now()
   if (inputError) throw inputError
   return false
+}
+
+// ALSA's default may bypass the desktop sound server even when that server has a working default device.
+async function withDefaultAudioDevice<T>(direction: "input" | "output", open: (backend: AudioBackend, deviceId: string) => Promise<T>): Promise<T> {
+  const resolve = (backend: AudioBackend, option?: AudioHostOptions) =>
+    direction === "input" ? backend.getDefaultInputDevice(option) : backend.getDefaultOutputDevice(option)
+  if (process.platform === "linux") {
+    for (const hostId of ["pipewire", "pulseaudio"] as const) {
+      try {
+        const backend = (requireRuntime(`node-cpal/backend-${hostId}`) as { convenience: AudioBackend }).convenience
+        const device = resolve(backend, { hostId })
+        if (device) return await open(backend, device.deviceId)
+      } catch (error) {
+        emit("diagnostic", `Default ${direction === "input" ? "microphone" : "audio output"} via ${hostId} unavailable: ${String(error)}`)
+      }
+    }
+  }
+  const device = resolve(cpal)
+  if (!device) throw new Error(`No default ${direction} device`)
+  return open(cpal, device.deviceId)
+}
+
+async function openMicrophoneOnce(deviceId: string): Promise<boolean> {
+  if (!deviceId) return withDefaultAudioDevice("input", openInputStream)
+  const device = cpal.getDevices({ direction: "input" }).find(candidate => candidate.deviceId === deviceId)
+  if (!device) throw new Error("Selected microphone is unavailable")
+  return openInputStream(cpal, device.deviceId)
 }
 
 async function openMicrophone(deviceId = "", retry = false): Promise<boolean> {
@@ -280,7 +315,7 @@ async function openMicrophone(deviceId = "", retry = false): Promise<boolean> {
     try {
       return await openMicrophoneOnce(deviceId)
     } catch (error) {
-      const detail = String(error)
+      const detail = deviceId ? `Input device ${deviceId}: ${String(error)}` : String(error)
       if (!retry || attempt >= 2 || /RPC_E_CHANGED_MODE|2147417850|0x80010106|permission|access denied/i.test(detail)) {
         throw new Error(`MICROPHONE_UNAVAILABLE: ${detail}`)
       }
@@ -301,6 +336,38 @@ async function closeSoundOutput(): Promise<void> {
   if (output) await output.stream.close()
 }
 
+// Drain the previous device before replacing its stream so rapid cues can finish playing.
+async function openSoundOutput(backend: AudioBackend, deviceId: string): Promise<SoundOutput> {
+  if (soundOutput?.deviceId === deviceId) return soundOutput
+  const config = backend.getDefaultOutputConfig(deviceId)
+  if (soundOutput) {
+    const deadline = Date.now() + 2000
+    while (soundOutput.stream.bufferedFrames > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 150))
+    await closeSoundOutput()
+  }
+  let failed = false
+  // The PulseAudio server's default playback buffer can delay short cues.
+  const streamConfig = { ...config, sampleFormat: "f32" }
+  const bufferSize = deviceId.startsWith("pulseaudio:") ? { type: "fixed", frames: Math.round(config.sampleRate * 0.02) } : undefined
+  const stream = await backend.createOutputStream({
+    deviceId,
+    config: bufferSize ? { ...streamConfig, bufferSize } : streamConfig,
+    autoStart: false,
+    onError: (error: Error) => {
+      failed = true
+      emit("warning", `Feedback sound unavailable: ${error.message}`)
+      queueSound(async () => { if (soundOutput?.stream === stream) await closeSoundOutput() })
+    }
+  })
+  if (failed) {
+    await stream.close()
+    throw new Error("Audio output failed to open")
+  }
+  soundOutput = { deviceId, config, stream, playing: false }
+  return soundOutput
+}
+
 function sound(name: "start" | "stop", trace?: { id: string; startedAt: number }): void {
   if (!playSound) { timing(trace, "sound_skipped", `kind=${name} reason=disabled`); return }
   const queuedAt = Date.now()
@@ -310,28 +377,10 @@ function sound(name: "start" | "stop", trace?: { id: string; startedAt: number }
     timing(trace, "sound_dequeued", `kind=${name} queueMs=${Date.now() - queuedAt}`)
     clearTimeout(soundIdle)
     try {
-      const device = cpal.getDefaultOutputDevice()
-      if (soundOutput && soundOutput.deviceId !== device.deviceId) {
-        const deadline = Date.now() + 2000
-        while (soundOutput.stream.bufferedFrames > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
-        await new Promise(resolve => setTimeout(resolve, 150))
-        await closeSoundOutput()
-      }
-      const reused = !!soundOutput
       const openStarted = Date.now()
-      if (!soundOutput) {
-        const config = cpal.getDefaultOutputConfig(device.deviceId)
-        let failed = false
-        const stream = await cpal.createOutputStream({ deviceId: device.deviceId, config: { ...config, sampleFormat: "f32" }, autoStart: false, onError: (error: Error) => {
-          failed = true
-          emit("warning", `Feedback sound unavailable: ${error.message}`)
-          queueSound(async () => { if (soundOutput?.stream === stream) await closeSoundOutput() })
-        } })
-        if (failed) { await stream.close(); throw new Error("Audio output failed to open") }
-        soundOutput = { deviceId: device.deviceId, config, stream, playing: false }
-      }
-      timing(trace, "sound_device_ready", `kind=${name} reused=${reused} openMs=${Date.now() - openStarted}`)
-      const output = soundOutput
+      const previous = soundOutput
+      const output = await withDefaultAudioDevice("output", openSoundOutput)
+      timing(trace, "sound_device_ready", `kind=${name} reused=${output === previous} openMs=${Date.now() - openStarted}`)
       const { config, stream } = output
       const wave = sherpa.readWave(join(__dirname, "sounds", `dictation_${name}.wav`))
       const mono = new sherpa.LinearResampler(wave.sampleRate, config.sampleRate).resample(wave.samples, true)

@@ -35,27 +35,42 @@ test("stop cue has two descending tones matching the start cue", async () => {
   expect(Math.max(...slice(0.26, samples.length / rate).map(Math.abs))).toBe(0)
 })
 
-test("feedback reuses its output, queues consecutive sounds, and releases it after idle", async () => {
+test.each(["pipewire", "pulseaudio", "alsa"])("feedback uses %s when available, queues consecutive sounds, and releases its output after idle", async host => {
   const root = await mkdtemp(join(tmpdir(), "dictation-sound-"))
   try {
     const modules = join(root, "node_modules")
     await mkdir(join(modules, "sherpa-onnx-node"), { recursive: true })
     await mkdir(join(modules, "node-cpal"), { recursive: true })
-    await writeFile(join(modules, "sherpa-onnx-node", "index.js"), `
+    await writeFile(
+      join(modules, "sherpa-onnx-node", "index.js"),
+      `
       exports.OfflineRecognizer = { createAsync: async () => ({}) };
       exports.Vad = class {};
       exports.LinearResampler = class { resample(samples) { return samples } };
       exports.readWave = () => ({ sampleRate: 16000, samples: new Float32Array(1600) });
-    `)
-    await writeFile(join(modules, "node-cpal", "index.js"), `
+    `
+    )
+    await writeFile(
+      join(modules, "node-cpal", "index.js"),
+      `
+      Object.defineProperty(process, 'platform', { value: 'linux' });
       let opens = 0;
-      exports.convenience = {
-        getDefaultInputDevice: () => ({ deviceId: 'mic' }),
-        getDefaultInputConfig: () => ({ sampleRate: 16000, channels: 1 }),
-        createInputStream: async () => ({ close: async () => {} }),
-        getDefaultOutputDevice: () => ({ deviceId: 'speaker' }),
-        getDefaultOutputConfig: () => ({ sampleRate: 16000, channels: 1 }),
-        createOutputStream: async () => {
+      exports.outputBackend = hostId => ({
+        getDefaultInputDevice: () => null,
+        getDefaultOutputDevice: options => {
+          if (hostId !== 'alsa' && options.hostId !== hostId) throw new Error('incorrect audio host');
+          return { deviceId: hostId + ':speaker' };
+        },
+        getDefaultOutputConfig: () => {
+          process.send({ event: 'selected_output', data: hostId });
+          if (hostId !== process.env.DICTATION_TEST_OUTPUT) throw new Error('output unavailable');
+          return { sampleRate: 16000, channels: 1 };
+        },
+        createOutputStream: async ({ deviceId, config }) => {
+          if (deviceId !== hostId + ':speaker') throw new Error('incorrect output device');
+          if (hostId === 'pulseaudio' && (config.bufferSize?.type !== 'fixed' || config.bufferSize?.frames !== 320)) {
+            throw new Error('expected a short PulseAudio playback buffer');
+          }
           const id = ++opens;
           await new Promise(resolve => setTimeout(resolve, 50));
           process.send({ event: 'opened', data: id });
@@ -74,13 +89,23 @@ test("feedback reuses its output, queues consecutive sounds, and releases it aft
             async close() { process.send({ event: 'output_closed', data: { id, buffered } }) }
           };
         }
+      });
+      exports.convenience = {
+        ...exports.outputBackend('alsa'),
+        getDefaultInputDevice: () => ({ deviceId: 'mic' }),
+        getDefaultInputConfig: () => ({ sampleRate: 16000, channels: 1 }),
+        createInputStream: async () => ({ close: async () => {} })
       };
-    `)
+    `
+    )
+    for (const backend of ["pipewire", "pulseaudio"]) {
+      await writeFile(join(modules, "node-cpal", `backend-${backend}.js`), `exports.convenience = require('./index.js').outputBackend('${backend}');`)
+    }
     const source = await readFile(join(process.cwd(), "src/engine-worker.ts"), "utf8")
     const worker = join(root, "worker.js")
     const timers = "const originalTimeout = global.setTimeout; global.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms === 300000 ? 400 : ms, ...args);\n"
     await writeFile(worker, timers + ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText)
-    const child = fork(worker, [], { env: { ...process.env, DICTATION_RUNTIME: root }, stdio: ["ignore", "ignore", "ignore", "ipc"] })
+    const child = fork(worker, [], { env: { ...process.env, DICTATION_RUNTIME: root, DICTATION_TEST_OUTPUT: host }, stdio: ["ignore", "ignore", "ignore", "ipc"] })
     try {
       type Message = { id?: number; event?: string; data?: unknown; error?: string }
       const messages: Message[] = []
@@ -103,6 +128,9 @@ test("feedback reuses its output, queues consecutive sounds, and releases it aft
       await waitFor(message => message.event === "write" && (message.data as { writes: number }).writes === 3)
       await waitFor(message => message.event === "diagnostic" && String(message.data).includes("session=sound-trace stage=sound_submitted") && String(message.data).includes("kind=start"))
       expect(messages.filter(message => message.event === "opened")).toHaveLength(1)
+      const attemptedHosts = [...new Set(messages.filter(message => message.event === "selected_output").map(message => message.data))]
+      const order = ["pipewire", "pulseaudio", "alsa"]
+      expect(attemptedHosts).toEqual(order.slice(0, order.indexOf(host) + 1))
       expect(messages.filter(message => message.event === "warning").map(message => message.data)).toEqual([expect.stringContaining("output queue is full")])
       const closed = await waitFor(message => message.event === "output_closed")
       expect(closed.data).toEqual({ id: 1, buffered: 0 })
