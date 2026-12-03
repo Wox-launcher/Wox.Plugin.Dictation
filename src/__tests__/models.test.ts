@@ -29,7 +29,7 @@ test("guides first-time users and restores background download progress after ch
   let changed!: (context: Context, key: string, value: string) => Promise<void>
   const api = {
     GetSetting: jest.fn(async () => ""), GetCacheFolder: jest.fn(async () => "cache"),
-    CreateWindow: jest.fn(), OnHotkey: jest.fn(async () => ({ Success: true })),
+    CreateWindow: jest.fn(), OnHotkey: jest.fn(async () => ({ Success: true })), Paste: jest.fn(),
     OnUnload: jest.fn(), OnSettingChanged: jest.fn(async (_ctx, callback) => { changed = callback }),
     OnGetDynamicSetting: jest.fn(async (_ctx, callback) => { dynamic = callback }), OnMRURestore: jest.fn(), OnDeepLink: jest.fn(),
     RegisterPluginTool: jest.fn(async () => ({})), ChangeQuery: jest.fn(), UpdateResult: jest.fn(async () => true), ShowToastMsg: jest.fn(),

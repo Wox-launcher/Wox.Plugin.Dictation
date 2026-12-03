@@ -1,12 +1,11 @@
-import type { Context, PublicAPI, AI, HotkeyEvent } from "@wox-launcher/wox-plugin"
+import type { Context, AI, HotkeyEvent } from "@wox-launcher/wox-plugin"
 import { cleanTranscript, sanitize, expandPrompt, chat, refineInput } from "../refine"
 import { Store, defaultAction, normalizeActions, recentContext } from "../store"
 import { safeEntry, platformPackage, download, models } from "../downloads"
 import * as downloads from "../downloads"
-import { Controller } from "../controller"
+import { Controller, type DictationAPI } from "../controller"
 import type { Engine } from "../engine"
 import type { DictationWindow } from "../window"
-import { TextInsert } from "../insert"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -26,8 +25,9 @@ function setupStore() {
     Log: jest.fn(async () => {}),
     InvokePluginTool: jest.fn(async () => ({ Output: { status: "playing" } })),
     Copy: jest.fn(async () => {}),
+    Paste: jest.fn(async () => ({ Success: true, ErrMsg: "" })),
     HideApp: jest.fn(async () => {})
-  } as unknown as PublicAPI
+  } as unknown as DictationAPI
   return { store: new Store(api, ctx), api, values }
 }
 
@@ -229,19 +229,14 @@ describe("session lifecycle", () => {
   test("a missing model shows only a toast without opening the dictation window", async () => {
     const { controller, engine, view, api } = setupController()
     jest.mocked(engine.downloads.ready).mockResolvedValue(false)
-    const capture = jest.spyOn(TextInsert.prototype, "capture")
-    try {
-      await controller.start(defaultAction, "", "activation", 123, true)
-      expect(api.ShowToastMsg).toHaveBeenCalledWith(ctx, { Message: "Error: Download a speech model first: dictate model" })
-      expect(view.show).not.toHaveBeenCalled()
-      expect(view.update).not.toHaveBeenCalled()
-      expect(api.HideApp).not.toHaveBeenCalled()
-      expect(capture).not.toHaveBeenCalled()
-      expect(engine.start).not.toHaveBeenCalled()
-      expect(controller.state).toBe("idle")
-    } finally {
-      capture.mockRestore()
-    }
+    await controller.start(defaultAction, { activationID: "activation" })
+    expect(api.ShowToastMsg).toHaveBeenCalledWith(ctx, { Message: "Error: Download a speech model first: dictate model" })
+    expect(view.show).not.toHaveBeenCalled()
+    expect(view.update).not.toHaveBeenCalled()
+    expect(api.HideApp).not.toHaveBeenCalled()
+    expect(api.Paste).not.toHaveBeenCalled()
+    expect(engine.start).not.toHaveBeenCalled()
+    expect(controller.state).toBe("idle")
   })
   test("reports a disconnected microphone without exposing a technical error", async () => {
     const { controller, engine, view, api } = setupController()
@@ -308,15 +303,13 @@ describe("session lifecycle", () => {
     expect(engine.dispose).toHaveBeenCalledWith("controller failure state=recording")
     expect(api.ShowToastMsg).toHaveBeenCalledWith(ctx, { Message: "Error: window update failed" })
   })
-  test("cancelling from the window restores the original app after closing it", async () => {
-    const restore = jest.spyOn(TextInsert.prototype, "restoreFocus").mockResolvedValue()
-    const { controller, view } = setupController()
-    await controller.start({ ...defaultAction, output: "clipboard" }, "", "", 123)
+  test("cancelling from the overlay closes it without pasting", async () => {
+    const { controller, view, api } = setupController()
+    await controller.start(defaultAction)
     await view.onCommand("cancel")
-    expect(restore).toHaveBeenCalledWith(123)
-    expect(jest.mocked(view.close).mock.invocationCallOrder[0]).toBeLessThan(restore.mock.invocationCallOrder[0])
+    expect(view.close).toHaveBeenCalled()
+    expect(api.Paste).not.toHaveBeenCalled()
     expect(controller.state).toBe("idle")
-    restore.mockRestore()
   })
   test("cancelling a recording keeps the model and waits for capture to close", async () => {
     const { controller, engine, store } = setupController()
@@ -665,130 +658,43 @@ describe("session lifecycle", () => {
       expect(view.update).not.toHaveBeenCalledWith(expect.objectContaining({ result: true }))
     } finally { jest.useRealTimers() }
   })
-  test("inserts into the captured target and closes the overlay on success", async () => {
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockResolvedValue("1:2:123")
-    const insert = jest.spyOn(TextInsert.prototype, "insert").mockResolvedValue(true)
+  test("pastes through Core after the overlay hides", async () => {
     const { controller, view, api } = setupController()
-    await controller.start(defaultAction, "", "", 123)
-    await controller.stop()
-    expect(capture).toHaveBeenCalledWith(123, expect.any(AbortSignal))
-    expect(insert).toHaveBeenCalledWith("1:2:123", "hello", expect.any(AbortSignal), expect.objectContaining({ id: expect.any(String) }))
-    expect(jest.mocked(view.hide).mock.invocationCallOrder[0]).toBeLessThan(insert.mock.invocationCallOrder[0])
+    const event: HotkeyEvent = {
+      SettingKey: "defaultHotkey", Kind: "normalCombo", Phase: "triggered", Hotkey: "ctrl+alt+d", ActivationID: "start", Timestamp: 1
+    }
+    await controller.onHotkey(event)
+    await controller.onHotkey({ ...event, ActivationID: "stop" })
+    expect(api.Paste).toHaveBeenCalledTimes(1)
+    expect(api.Paste).toHaveBeenCalledWith(ctx, { type: "text", text: "hello" })
+    expect(jest.mocked(view.hide).mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(api.Paste).mock.invocationCallOrder[0])
     expect(view.close).toHaveBeenCalled()
     expect(api.Copy).not.toHaveBeenCalled()
-    capture.mockRestore()
-    insert.mockRestore()
   })
-  test("captures a selection action target after hiding Wox", async () => {
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockResolvedValue("1:2:123")
-    const { controller, api } = setupController()
-    await controller.start(defaultAction, "selected text", "", 123, true)
-    expect(jest.mocked(api.HideApp).mock.invocationCallOrder[0]).toBeLessThan(capture.mock.invocationCallOrder[0])
-    expect(capture).toHaveBeenCalledWith(123, expect.any(AbortSignal))
-    await controller.cancel()
-    capture.mockRestore()
-  })
-  test("captures a hotkey target before displaying or hiding Wox windows", async () => {
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockResolvedValue("1:2:123")
-    const { controller, api, view } = setupController()
-    await controller.start(defaultAction, "", "", 123)
-    expect(capture.mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(view.show).mock.invocationCallOrder[0])
-    expect(capture.mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(api.HideApp).mock.invocationCallOrder[0])
-    await controller.cancel()
-    capture.mockRestore()
-  })
-  test("shows the overlay without taking focus while input target capture is pending", async () => {
-    let finish!: (target: string) => void
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    const { controller, view, api, engine } = setupController()
-    const starting = controller.start(defaultAction, "", "", 123)
-    while (!jest.mocked(view.show).mock.calls.length) await new Promise(resolve => setImmediate(resolve))
-    expect(view.show).toHaveBeenCalledWith(false)
-    expect(api.HideApp).not.toHaveBeenCalled()
-    expect(engine.start).toHaveBeenCalledTimes(1)
-    expect(controller.state).toBe("recording")
-    finish("1:2:123")
-    await starting
-    expect(view.show).toHaveBeenLastCalledWith()
-    await controller.cancel()
-    capture.mockRestore()
-  })
-  test("stopping closes the microphone while target capture is still pending", async () => {
-    let finish!: (target: string) => void
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    const insert = jest.spyOn(TextInsert.prototype, "insert").mockResolvedValue(true)
-    const { controller, engine } = setupController()
-    const starting = controller.start(defaultAction, "", "", 123)
-    while (controller.state !== "recording") await new Promise(resolve => setImmediate(resolve))
-    const stopping = controller.stop()
-    while (!jest.mocked(engine.stopCapture).mock.calls.length) await new Promise(resolve => setTimeout(resolve, 10))
-    expect(insert).not.toHaveBeenCalled()
-    finish("1:2:123")
-    await Promise.all([starting, stopping])
-    expect(insert).toHaveBeenCalledWith("1:2:123", "hello", expect.any(AbortSignal), expect.objectContaining({ id: expect.any(String) }))
-    capture.mockRestore()
-    insert.mockRestore()
-  })
-  test("cancelling while target capture is pending releases a late target", async () => {
-    let finish!: (target: never) => void
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    const release = jest.spyOn(TextInsert.prototype, "release")
-    const { controller, engine } = setupController()
-    const starting = controller.start(defaultAction, "", "", 123)
-    await Promise.resolve()
-    await controller.cancel()
-    const child = { kill: jest.fn() }
-    finish({ kind: "mac", child } as never)
-    await starting
-    await new Promise(resolve => setImmediate(resolve))
-    expect(release).toHaveBeenCalledWith(expect.objectContaining({ child }))
-    expect(child.kill).toHaveBeenCalled()
-    expect(engine.start).not.toHaveBeenCalled()
-    capture.mockRestore()
-    release.mockRestore()
-  })
-  test("a silent recording releases a target captured after it finishes", async () => {
-    let finish!: (target: never) => void
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    const { controller, engine } = setupController()
+  test("does not paste an empty recording", async () => {
+    const { controller, engine, api, view } = setupController()
     jest.mocked(engine.stop).mockResolvedValue("")
-    const starting = controller.start(defaultAction, "", "", 123)
-    while (controller.state !== "recording") await new Promise(resolve => setImmediate(resolve))
+    await controller.start(defaultAction)
     await controller.stop()
-    const child = { kill: jest.fn() }
-    finish({ kind: "mac", child } as never)
-    await starting
-    await new Promise(resolve => setImmediate(resolve))
-    expect(child.kill).toHaveBeenCalled()
+    expect(api.Paste).not.toHaveBeenCalled()
+    expect(api.Copy).not.toHaveBeenCalled()
+    expect(view.close).toHaveBeenCalled()
     expect(controller.state).toBe("idle")
-    capture.mockRestore()
   })
-  test("explains missing macOS Accessibility access when falling back to the clipboard", async () => {
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockRejectedValue(new Error("macOS Accessibility permission is required"))
-    const { controller, api } = setupController()
-    await controller.start(defaultAction, "", "", 123)
-    await controller.stop()
-    expect(api.Copy).toHaveBeenCalledWith(ctx, { type: "text", text: "hello" })
-    expect(api.Log).toHaveBeenCalledWith(ctx, "Warning", expect.stringContaining("macOS Accessibility permission is required"))
-    expect(api.GetTranslation).toHaveBeenCalledWith(ctx, "plugin_dictation_insert_accessibility")
-    expect(api.ShowToastMsg).toHaveBeenCalledWith(ctx, { Message: expect.stringContaining("Allow Accessibility access") })
-    capture.mockRestore()
-  })
-  test("copies the transcript and shows a notification if insertion fails", async () => {
-    const capture = jest.spyOn(TextInsert.prototype, "capture").mockResolvedValue("1:2:123")
-    const insert = jest.spyOn(TextInsert.prototype, "insert").mockRejectedValue(new Error("focus changed"))
+  test("copies the transcript and shows a notification if Core cannot paste", async () => {
     const { controller, view, store, api } = setupController()
-    await controller.start(defaultAction, "", "", 123)
+    jest.mocked(api.Paste).mockResolvedValue({ Success: false, ErrMsg: "focus changed" })
+    await controller.start(defaultAction)
     await controller.stop()
+    expect(api.Paste).toHaveBeenCalledWith(ctx, { type: "text", text: "hello" })
     expect(api.Copy).toHaveBeenCalledWith(ctx, { type: "text", text: "hello" })
     expect(api.ShowToastMsg).toHaveBeenCalledWith(ctx, { Message: "plugin_dictation_insert_fallback" })
     expect(store.history[0].content).toBe("hello")
     expect(view.close).toHaveBeenCalled()
-    capture.mockRestore()
-    insert.mockRestore()
   })
   test("keeps the transcript visible if automatic insertion and copying fail", async () => {
     const { controller, view, store, api } = setupController()
+    jest.mocked(api.Paste).mockRejectedValue(new Error("paste unavailable"))
     jest.mocked(api.Copy).mockRejectedValue(new Error("clipboard unavailable"))
     await controller.start(defaultAction)
     await controller.stop()
@@ -963,11 +869,13 @@ describe("session lifecycle", () => {
   })
   test("double stop yields one history entry and one fallback copy", async () => {
     const { controller, engine, store, api } = setupController()
+    jest.mocked(api.Paste).mockResolvedValue({ Success: false, ErrMsg: "focus changed" })
     await controller.start(defaultAction)
     await Promise.all([controller.stop(), controller.stop()])
     expect(engine.stop).toHaveBeenCalledTimes(1)
     expect(store.history).toHaveLength(1)
     expect(controller.state).toBe("idle")
+    expect(api.Paste).toHaveBeenCalledTimes(1)
     expect(api.Copy).toHaveBeenCalledTimes(1)
   })
   test("cancel during startup prevents microphone activation", async () => {

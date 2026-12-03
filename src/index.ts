@@ -5,9 +5,9 @@ import { Downloads, exists, models } from "./downloads"
 import { Engine, type Device } from "./engine"
 import { Store, type Action, type History } from "./store"
 import { DictationWindow } from "./window"
-import { Controller } from "./controller"
+import { Controller, type DictationAPI } from "./controller"
 
-let api: PublicAPI, store: Store, engine: Engine, controller: Controller
+let api: DictationAPI, store: Store, engine: Engine, controller: Controller
 let download: { modelId: string; status: string } | undefined
 let visibleModel: { ctx: Context; ids: Map<string, string> } | undefined
 const icon = { ImageType: "relative" as const, ImageData: "images/app.svg" }
@@ -55,13 +55,17 @@ function historyResult(ctx: Context, item: History): Result {
     ]
   }
 }
-function actionResult(ctx: Context, action: Action, selection = "", targetPid?: number): Result {
+function actionResult(action: Action, selection = ""): Result {
   return {
     Title: `Start ${action.name}`,
     SubTitle: action.output === "input" ? "Offline recognition" : `Offline recognition • ${action.output}`,
     Icon: icon,
     IdentityKey: selection ? undefined : `action:${action.id}`,
-    Actions: [{ Name: "Start dictation", ContextData: selection ? {} : { actionId: action.id }, Action: guarded(ctx, () => controller.start(action, selection, "", targetPid, true)) }]
+    Actions: [{
+      Name: "Start dictation",
+      ContextData: selection ? {} : { actionId: action.id },
+      Action: context => guarded(context, () => controller.start(action, { selection }))()
+    }]
   }
 }
 function row(ctx: Context, title: string, subtitle: string, work: () => Promise<void>): Result {
@@ -134,9 +138,11 @@ async function updateModel(model: (typeof models)[number]): Promise<void> {
 
 export const plugin: Plugin = {
   init: async (ctx, params) => {
-    api = params.API
+    const hostAPI = params.API as DictationAPI
     if (Number(process.versions.node.split(".")[0]) < 22) throw new Error("Dictation requires Node.js 22 or later")
-    if (typeof api.CreateWindow !== "function" || typeof api.OnHotkey !== "function") throw new Error("This version of Wox does not support dictation. Please update Wox.")
+    if (typeof hostAPI.CreateWindow !== "function" || typeof hostAPI.OnHotkey !== "function" || typeof hostAPI.Paste !== "function")
+      throw new Error("This version of Wox does not support dictation. Please update Wox.")
+    api = hostAPI
     store = new Store(api, ctx)
     await store.load()
     engine = new Engine(new Downloads(await api.GetCacheFolder(ctx)), params.PluginDirectory)
@@ -202,7 +208,7 @@ export const plugin: Plugin = {
         return item ? historyResult(context, item) : null
       }
       const action = store.actions.find(a => a.id === data.ContextData.actionId && !a.disabled && !a.prompt.includes("{wox:selected_text}"))
-      return action ? actionResult(context, action) : null
+      return action ? actionResult(action) : null
     })
     await api.OnDeepLink(ctx, async (context, data) => {
       await guarded(context, async () => {
@@ -232,7 +238,7 @@ export const plugin: Plugin = {
       return {
         Results: store.actions
           .filter(action => action.type === "custom" && !action.disabled)
-          .map(action => actionResult(ctx, action, query.Selection.Text, query.Env?.ActiveWindowPid))
+          .map(action => actionResult(action, query.Selection.Text))
       }
     }
     const search = [query.Command, query.Search].filter(Boolean).join(" ").trim()

@@ -5,7 +5,7 @@ import type { Downloads } from "../downloads"
 import { models } from "../downloads"
 import { Controller } from "../controller"
 import { defaultAction, Store } from "../store"
-import type { Context, PublicAPI } from "@wox-launcher/wox-plugin"
+import type { Context } from "@wox-launcher/wox-plugin"
 import type { DictationWindow } from "../window"
 
 jest.mock("node:child_process", () => ({ spawn: jest.fn() }))
@@ -53,7 +53,7 @@ test("preloading makes the model available and respects the idle timeout", async
   test("consecutive recordings reuse the process without a loading message", async () => {
   const { engine, child } = await setup()
   Object.assign(engine.downloads, { ready: jest.fn(async () => true), finishMigratedModel: jest.fn(async () => {}) })
-  const api = { HideApp: jest.fn(async () => {}), GetTranslation: jest.fn(async () => "Processing"), SetSetting: jest.fn(async () => ({ Success: true })), Copy: jest.fn(async () => {}), Log: jest.fn(async () => {}) } as unknown as PublicAPI
+  const api = { HideApp: jest.fn(async () => {}), GetTranslation: jest.fn(async () => "Processing"), SetSetting: jest.fn(async () => ({ Success: true })), Copy: jest.fn(async () => {}), Log: jest.fn(async () => {}) } as unknown as ConstructorParameters<typeof Controller>[0]
   const ctx = {} as Context
   const store = new Store(api, ctx)
   store.settings.model = models[0].id

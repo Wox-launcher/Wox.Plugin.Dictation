@@ -1,4 +1,4 @@
-import type { Context, PublicAPI, Query, Result } from "@wox-launcher/wox-plugin"
+import type { Context, ExecuteResultAction, PublicAPI, Query, Result } from "@wox-launcher/wox-plugin"
 import { Controller } from "../controller"
 import { plugin } from "../index"
 import { DictationWindow } from "../window"
@@ -13,6 +13,7 @@ test("text selections show enabled custom actions without the built-in dictation
     GetSetting: jest.fn(async () => ""),
     GetCacheFolder: jest.fn(async () => "cache"),
     CreateWindow: jest.fn(),
+    Paste: jest.fn(),
     OnGetDynamicSetting: jest.fn(),
     OnUnload: jest.fn(),
     OnSettingChanged: jest.fn((_ctx, callback) => { changeSetting = callback }),
@@ -42,4 +43,11 @@ test("text selections show enabled custom actions without the built-in dictation
   ]))
   const { Results } = await plugin.query(ctx, query) as { Results: Result[] }
   expect(Results.map(result => result.Title)).toEqual(["Start Rewrite selection", "Start Copy transcript"])
+  const start = jest.spyOn(Controller.prototype, "start").mockResolvedValue()
+  const actionContext: Context = { ...ctx, Values: { SessionId: "action", QueryId: query.Id } }
+  const action = Results[0].Actions![0] as ExecuteResultAction
+  await action.Action(actionContext, {} as Parameters<ExecuteResultAction["Action"]>[1])
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({ name: "Rewrite selection" }), {
+    selection: "Selected text"
+  })
 })

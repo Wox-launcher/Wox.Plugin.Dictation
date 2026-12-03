@@ -14,9 +14,6 @@ async function build() {
     }
   }
   await cp("sounds", "dist/sounds", { recursive: true })
-  await cp("src/insert-windows.ps1", "dist/insert-windows.ps1")
-  await cp("src/insert-macos.js", "dist/insert-macos.js")
-  await cp("src/insert-linux.py", "dist/insert-linux.py")
   await cp("images", "dist/images", { recursive: true })
   await cp("plugin.json", "dist/plugin.json")
   await cp("LICENSE", "dist/LICENSE")
