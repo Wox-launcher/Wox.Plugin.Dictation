@@ -1,4 +1,4 @@
-import type { Context, Plugin, PublicAPI, Query, Result } from "@wox-launcher/wox-plugin"
+import type { Context, Plugin, PublicAPI, Query, RestoreQueryResultRequest, Result } from "@wox-launcher/wox-plugin"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { Downloads, exists, models } from "./downloads"
@@ -12,7 +12,7 @@ let download: { modelId: string; status: string } | undefined
 let visibleModel: { ctx: Context; ids: Map<string, string> } | undefined
 const icon = { ImageType: "relative" as const, ImageData: "images/app.svg" }
 
-// All UI entry points share failure reporting, including callbacks restored by MRU.
+// All UI entry points share failure reporting, including restored results.
 function guarded(ctx: Context, work: () => Promise<void>): () => Promise<void> {
   return async () => {
     try {
@@ -33,6 +33,10 @@ function historyResult(ctx: Context, item: History): Result {
     SubTitle: new Date(item.timestamp).toLocaleString(),
     Icon: icon,
     IdentityKey: `history:${item.id}`,
+    Restore: {
+      Data: { kind: "history", historyId: item.id },
+      Dynamic: false
+    },
     Score: item.timestamp,
     Group: `i18n:plugin_dictation_group_${group}`,
     GroupScore: group === "today" ? 90 : group === "yesterday" ? 80 : 70,
@@ -40,7 +44,6 @@ function historyResult(ctx: Context, item: History): Result {
     Actions: [
       {
         Name: "Copy",
-        ContextData: { historyId: item.id },
         Action: guarded(ctx, async () => {
           await api.Copy(ctx, { type: "text", text: item.content })
         })
@@ -56,14 +59,15 @@ function historyResult(ctx: Context, item: History): Result {
   }
 }
 function actionResult(action: Action, selection = ""): Result {
+  const restorable = !selection && !action.disabled && !action.prompt.includes("{wox:selected_text}")
   return {
     Title: `Start ${action.name}`,
     SubTitle: action.output === "input" ? "Offline recognition" : `Offline recognition • ${action.output}`,
     Icon: icon,
-    IdentityKey: selection ? undefined : `action:${action.id}`,
+    IdentityKey: restorable ? `action:${action.id}` : undefined,
+    Restore: restorable ? { Data: { kind: "action", actionId: action.id }, Dynamic: false } : undefined,
     Actions: [{
       Name: "Start dictation",
-      ContextData: selection ? {} : { actionId: action.id },
       Action: context => guarded(context, () => controller.start(action, { selection }))()
     }]
   }
@@ -104,6 +108,12 @@ async function modelResult(ctx: Context, model: (typeof models)[number], id: str
       }).catch(() => {})
     })
   result.Id = id
+  result.IdentityKey = `model:${model.id}`
+  result.Restore = {
+    Data: { kind: "model", modelId: model.id },
+    Dynamic: true,
+    ExcludeFromHomepage: true
+  }
   result.Tails = ready && store.settings.model === model.id ? [{ Type: "text", Text: "Selected", TextCategory: "success" }] : []
   result.Actions![0].PreventHideAfterAction = true
   if (ready) result.Actions!.push({
@@ -202,14 +212,6 @@ export const plugin: Plugin = {
     })
     const hotkeys = await api.OnHotkey(ctx, { Callback: (context, event) => guarded(context, () => controller.onHotkey(event))() })
     if (!hotkeys.Success) throw new Error(hotkeys.ErrMsg || "Unable to subscribe to hotkeys")
-    await api.OnMRURestore(ctx, async (context, data) => {
-      if (data.ContextData.historyId) {
-        const item = store.history.find(h => h.id === data.ContextData.historyId)
-        return item ? historyResult(context, item) : null
-      }
-      const action = store.actions.find(a => a.id === data.ContextData.actionId && !a.disabled && !a.prompt.includes("{wox:selected_text}"))
-      return action ? actionResult(action) : null
-    })
     await api.OnDeepLink(ctx, async (context, data) => {
       await guarded(context, async () => {
         if (data.command === "stop") await controller.stop()
@@ -258,5 +260,24 @@ export const plugin: Plugin = {
     }
     if (!search && !store.history.length) return { Results: [{ Title: "i18n:plugin_dictation_history_empty_title", SubTitle: "i18n:plugin_dictation_history_empty_subtitle", Icon: icon }] }
     return { Results: store.history.filter(h => `${h.content} ${h.originalContent || ""}`.toLowerCase().includes(search.toLowerCase())).map(h => historyResult(ctx, h)) }
+  },
+  restoreQueryResult: async (ctx: Context, request: RestoreQueryResultRequest): Promise<Result | null> => {
+    const kind = request.Data?.kind
+    if (kind === "history" || request.Data?.historyId || request.IdentityKey.startsWith("history:")) {
+      const historyId = request.Data?.historyId || request.IdentityKey.slice("history:".length)
+      const item = store.history.find(h => h.id === historyId)
+      return item ? historyResult(ctx, item) : null
+    }
+    if (kind === "model" || request.Data?.modelId || request.IdentityKey.startsWith("model:")) {
+      const modelId = request.Data?.modelId || request.IdentityKey.slice("model:".length)
+      const model = models.find(m => m.id === modelId)
+      return model ? modelResult(ctx, model, randomUUID()) : null
+    }
+    if (kind === "action" || request.Data?.actionId || request.IdentityKey.startsWith("action:")) {
+      const actionId = request.Data?.actionId || request.IdentityKey.slice("action:".length)
+      const action = store.actions.find(a => a.id === actionId && !a.disabled && !a.prompt.includes("{wox:selected_text}"))
+      return action ? actionResult(action) : null
+    }
+    return null
   }
 }

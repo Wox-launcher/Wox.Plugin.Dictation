@@ -18,7 +18,6 @@ test("text selections show enabled custom actions without the built-in dictation
     OnUnload: jest.fn(),
     OnSettingChanged: jest.fn((_ctx, callback) => { changeSetting = callback }),
     OnHotkey: jest.fn(async () => ({ Success: true })),
-    OnMRURestore: jest.fn(),
     OnDeepLink: jest.fn(),
     RegisterPluginTool: jest.fn(async () => ({}))
   } as unknown as PublicAPI
@@ -43,6 +42,7 @@ test("text selections show enabled custom actions without the built-in dictation
   ]))
   const { Results } = await plugin.query(ctx, query) as { Results: Result[] }
   expect(Results.map(result => result.Title)).toEqual(["Start Rewrite selection", "Start Copy transcript"])
+  expect(Results.every(result => result.IdentityKey === undefined && result.Restore === undefined)).toBe(true)
   const start = jest.spyOn(Controller.prototype, "start").mockResolvedValue()
   const actionContext: Context = { ...ctx, Values: { SessionId: "action", QueryId: query.Id } }
   const action = Results[0].Actions![0] as ExecuteResultAction

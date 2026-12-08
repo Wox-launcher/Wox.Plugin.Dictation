@@ -23,12 +23,6 @@
     },
     {
       "Name": "querySelection"
-    },
-    {
-      "Name": "mru",
-      "Params": {
-        "HashBy": "identityKey"
-      }
     }
   ],
   "I18n": {

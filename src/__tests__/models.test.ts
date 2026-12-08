@@ -31,7 +31,7 @@ test("guides first-time users and restores background download progress after ch
     GetSetting: jest.fn(async () => ""), GetCacheFolder: jest.fn(async () => "cache"),
     CreateWindow: jest.fn(), OnHotkey: jest.fn(async () => ({ Success: true })), Paste: jest.fn(),
     OnUnload: jest.fn(), OnSettingChanged: jest.fn(async (_ctx, callback) => { changed = callback }),
-    OnGetDynamicSetting: jest.fn(async (_ctx, callback) => { dynamic = callback }), OnMRURestore: jest.fn(), OnDeepLink: jest.fn(),
+    OnGetDynamicSetting: jest.fn(async (_ctx, callback) => { dynamic = callback }), OnDeepLink: jest.fn(),
     RegisterPluginTool: jest.fn(async () => ({})), ChangeQuery: jest.fn(), UpdateResult: jest.fn(async () => true), ShowToastMsg: jest.fn(),
     SetSetting: jest.fn(async () => ({ Success: true })), RefreshQuery: jest.fn()
   } as unknown as PublicAPI
@@ -47,11 +47,14 @@ test("guides first-time users and restores background download progress after ch
   expect((await dynamic(ctx, "dictionary")).Value.Key).toBe("dictionary")
   const initial = await query("")
   expect(initial.Results).toHaveLength(1)
+  expect(initial.Results[0].Restore).toBeUndefined()
   await execute(initial.Results[0].Actions![0] as ExecuteResultAction)
   expect(api.ChangeQuery).toHaveBeenCalledWith(ctx, { QueryType: "input", QueryText: "dictate model " })
 
   await changed(ctx, "model", models[1].id)
   const listing = await query("model")
+  expect(listing.Results[0].IdentityKey).toBe(`model:${models[0].id}`)
+  expect(listing.Results[0].Restore).toEqual({ Data: { kind: "model", modelId: models[0].id }, Dynamic: true, ExcludeFromHomepage: true })
   await execute(listing.Results[0].Actions![0] as ExecuteResultAction)
   report("42%")
   expect(api.UpdateResult).toHaveBeenCalledWith(ctx, { Id: listing.Results[0].Id, SubTitle: "42%" })
@@ -71,12 +74,21 @@ test("guides first-time users and restores background download progress after ch
   const selected = (await query("model")).Results[0]
   expect(selected.Title).toBe(models[0].name)
   expect(selected.Tails).toEqual([{ Type: "text", Text: "Selected", TextCategory: "success" }])
-  expect((await query("")).Results[0].Title).toBe("i18n:plugin_dictation_history_empty_title")
+  const emptyHistory = await query("")
+  expect(emptyHistory.Results[0].Title).toBe("i18n:plugin_dictation_history_empty_title")
+  expect(emptyHistory.Results[0].Restore).toBeUndefined()
   await changed(ctx, "history", JSON.stringify([
     { id: "1", content: "Hello world", originalContent: "Unpolished words", timestamp: Date.now() },
     { id: "2", content: "devices and history", timestamp: Date.now() - 86400000 }
   ]))
-  expect((await query("")).Results.map(item => item.Title)).toEqual(["Hello world", "devices and history"])
+  const historyResults = (await query("")).Results
+  expect(historyResults.map(item => item.Title)).toEqual(["Hello world", "devices and history"])
+  expect(historyResults[0].IdentityKey).toBe("history:1")
+  expect(historyResults[0].Restore).toEqual({ Data: { kind: "history", historyId: "1" }, Dynamic: false })
+  expect((await plugin.restoreQueryResult?.(ctx, { IdentityKey: "history:1", Data: { kind: "history", historyId: "1" }, Title: "", SubTitle: "", Icon: historyResults[0].Icon, Env: {} as Query["Env"] }))?.Title).toBe("Hello world")
+  expect(await plugin.restoreQueryResult?.(ctx, { IdentityKey: "history:missing", Data: { kind: "history", historyId: "missing" }, Title: "", SubTitle: "", Icon: historyResults[0].Icon, Env: {} as Query["Env"] })).toBeNull()
+  expect((await plugin.restoreQueryResult?.(ctx, { IdentityKey: `model:${models[0].id}`, Data: { kind: "model", modelId: models[0].id }, Title: "", SubTitle: "", Icon: historyResults[0].Icon, Env: {} as Query["Env"] }))?.Title).toBe(models[0].name)
+  expect((await plugin.restoreQueryResult?.(ctx, { IdentityKey: "action:default", Data: { kind: "action", actionId: "default" }, Title: "", SubTitle: "", Icon: historyResults[0].Icon, Env: {} as Query["Env"] }))?.IdentityKey).toBe("action:default")
   expect((await query("UNPOLISHED")).Results.map(item => item.Title)).toEqual(["Hello world"])
   expect((await query("devices")).Results.map(item => item.Title)).toEqual(["devices and history"])
   expect((await query("history")).Results.map(item => item.Title)).toEqual(["devices and history"])

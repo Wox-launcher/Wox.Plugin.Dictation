@@ -7,7 +7,8 @@ function setup() {
   const update = jest.fn<Promise<{ Success: boolean; ErrMsg: string }>, [Context, WindowContentUpdateOption]>(async () => ({ Success: true, ErrMsg: "" }))
   const window = {
     ID: "window-1", Show: jest.fn(async () => ({ Success: true })), Hide: jest.fn(async () => ({ Success: true })),
-    Close: jest.fn(async () => ({ Success: true })), SetOptions: jest.fn(async () => ({ Success: true })),
+    Close: jest.fn(async () => ({ Success: true })), GetBounds: jest.fn(async () => ({ Success: true })),
+    SaveFile: jest.fn(async () => ({ Success: true })), SetOptions: jest.fn(async () => ({ Success: true })),
     Content: { Update: update, Set: jest.fn(async () => ({ Success: true })), Command: jest.fn(async () => ({ Success: true })) }
   } satisfies PluginWindow
   const api = {
