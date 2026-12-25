@@ -1,4 +1,5 @@
-import type { Context, Plugin, PublicAPI, Query, RestoreQueryResultRequest, Result } from "@wox-launcher/wox-plugin"
+import { actionIcons } from "./actionIcons"
+import type { Context, Plugin, PublicAPI, Query, RestoreQueryResultRequest, Result, WoxImage } from "@wox-launcher/wox-plugin"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { Downloads, exists, models } from "./downloads"
@@ -44,12 +45,14 @@ function historyResult(ctx: Context, item: History): Result {
     Actions: [
       {
         Name: "Copy",
+        Icon: actionIcons.copy,
         Action: guarded(ctx, async () => {
           await api.Copy(ctx, { type: "text", text: item.content })
         })
       },
       {
         Name: "Delete",
+        Icon: actionIcons.delete,
         Action: guarded(ctx, async () => {
           await store.deleteHistory(item.id)
           await api.RefreshQuery(ctx, { PreserveSelectedIndex: true })
@@ -68,12 +71,13 @@ function actionResult(action: Action, selection = ""): Result {
     Restore: restorable ? { Data: { kind: "action", actionId: action.id }, Dynamic: false } : undefined,
     Actions: [{
       Name: "Start dictation",
+      Icon: actionIcons.mic,
       Action: context => guarded(context, () => controller.start(action, { selection }))()
     }]
   }
 }
-function row(ctx: Context, title: string, subtitle: string, work: () => Promise<void>): Result {
-  return { Title: title, SubTitle: subtitle, Icon: icon, Actions: [{ Name: title, Action: guarded(ctx, work) }] }
+function row(ctx: Context, title: string, subtitle: string, work: () => Promise<void>, actionIcon: WoxImage = actionIcons.open): Result {
+  return { Title: title, SubTitle: subtitle, Icon: icon, Actions: [{ Name: title, Icon: actionIcon, Action: guarded(ctx, work) }] }
 }
 
 async function modelResult(ctx: Context, model: (typeof models)[number], id: string): Promise<Result> {
@@ -106,7 +110,7 @@ async function modelResult(ctx: Context, model: (typeof models)[number], id: str
         await updateModel(model)
         await api.ShowToastMsg(ctx, { Message: `Model download failed: ${String(error)}` })
       }).catch(() => {})
-    })
+    }, ready ? actionIcons.check : actionIcons.download)
   result.Id = id
   result.IdentityKey = `model:${model.id}`
   result.Restore = {
@@ -118,6 +122,7 @@ async function modelResult(ctx: Context, model: (typeof models)[number], id: str
   result.Actions![0].PreventHideAfterAction = true
   if (ready) result.Actions!.push({
     Name: "Delete downloaded model",
+    Icon: actionIcons.delete,
     PreventHideAfterAction: true,
     Action: guarded(ctx, async () => {
       if (controller.state !== "idle") throw new Error("Stop dictation first")
