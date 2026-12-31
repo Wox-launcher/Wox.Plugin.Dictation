@@ -163,7 +163,7 @@ export class DictationWindow {
     await task
   }
 
-  async hide(): Promise<void> {
+  async hide({ animate = true } = {}): Promise<void> {
     const visibility = ++this.visibility
     this.cancelHide?.()
     const wasVisible = this.visible
@@ -180,7 +180,7 @@ export class DictationWindow {
     clearTimeout(this.hoverLeaveTimer)
     const task = this.visibilityTask.catch(() => {}).then(async () => {
       if (!this.window || visibility !== this.visibility) return
-      if (wasVisible) {
+      if (wasVisible && animate) {
         await this.posting.catch(() => {})
         if (!this.window || visibility !== this.visibility) return
         await this.send(this.window, this.state, false)

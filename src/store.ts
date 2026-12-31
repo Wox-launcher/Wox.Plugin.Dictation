@@ -115,6 +115,10 @@ export class Store {
     return task
   }
 
+  flushHistory(): Promise<void> {
+    return this.writes
+  }
+
   addHistory(content: string, originalContent: string): Promise<void> {
     return this.edit(async () => {
       const next = [{ id: randomUUID(), content, originalContent: originalContent === content ? undefined : originalContent, timestamp: Date.now() }, ...this.history].slice(0, 500)

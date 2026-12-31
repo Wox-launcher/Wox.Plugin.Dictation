@@ -54,6 +54,18 @@ test("reuses a WoxView window, resizes it, and replays state after hiding", asyn
   expect(window.Close).toHaveBeenCalledTimes(1)
 })
 
+test("instant hide skips the animated frame and preserves the next opening", async () => {
+  const { view, window, update } = setup()
+  await view.show()
+  update.mockClear()
+  await view.hide({ animate: false })
+  expect(update).not.toHaveBeenCalled()
+  expect(window.Hide).toHaveBeenCalledTimes(1)
+  await view.show()
+  expect(update.mock.calls.map(([, option]) => tree(option.Data).find(n => n.key === "panel")?.props?.style?.opacity)).toEqual([0, 1])
+  await view.destroy()
+})
+
 test("reopening during the exit animation cancels the pending hide", async () => {
   const { view, window, update } = setup()
   await view.show()

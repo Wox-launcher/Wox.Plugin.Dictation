@@ -98,8 +98,8 @@ export class Engine {
     if (this.child === child) this.loadedModel = model.id
     this.onEvent({ event: "diagnostic", data: `engine start completed pid=${child?.pid} model=${model.id} elapsedMs=${Date.now() - started} retained=${this.child === child}` })
   }
-  async warmMicrophone(deviceId: string): Promise<void> {
-    await this.request("warm-microphone", { deviceId })
+  async warmMicrophone(deviceId: string, retry = false): Promise<void> {
+    await this.request("warm-microphone", { deviceId, retry })
   }
   async preload(model: Model, keepLoaded: boolean): Promise<void> {
     const child = this.child

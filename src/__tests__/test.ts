@@ -345,6 +345,7 @@ describe("session lifecycle", () => {
     jest.useFakeTimers()
     try {
       const { controller, engine, view } = setupController()
+      jest.mocked(engine.stopCapture).mockImplementation(() => new Promise(resolve => setTimeout(resolve, 250)))
       await controller.start({ ...defaultAction, output: "overlay" })
       const stopping = controller.stop()
       await jest.advanceTimersByTimeAsync(100)
@@ -354,7 +355,8 @@ describe("session lifecycle", () => {
       expect(engine.feedback).toHaveBeenCalledTimes(1)
       expect(engine.feedback).toHaveBeenCalledWith("stop", expect.any(String), expect.any(Number))
       expect(engine.cancel).toHaveBeenCalledTimes(1)
-      expect(engine.stopCapture).not.toHaveBeenCalled()
+      expect(engine.stopCapture).toHaveBeenCalledTimes(1)
+      expect(engine.stop).not.toHaveBeenCalled()
     } finally { jest.useRealTimers() }
   })
   test("cancelling while the microphone is closing does not repeat the stop cue", async () => {
@@ -554,7 +556,7 @@ describe("session lifecycle", () => {
       await controller.start({ ...defaultAction, type: "custom", prompt: "{wox:dictation_text}", output: "overlay" })
       jest.mocked(view.update).mockClear()
       const stopping = controller.stop()
-      await jest.advanceTimersByTimeAsync(250)
+      await jest.advanceTimersByTimeAsync(0)
       expect(engine.stop).toHaveBeenCalled()
       await jest.advanceTimersByTimeAsync(499)
       expect(view.update).not.toHaveBeenCalledWith(expect.objectContaining({ busy: true }))
@@ -568,6 +570,7 @@ describe("session lifecycle", () => {
       expect(view.update).toHaveBeenLastCalledWith({ status: "plugin_dictation_action_ai_processing", busy: true })
       callbacks[1]({ Status: "finished", Data: "Done" } as AI.ChatStreamData)
       await stopping
+      await store.flushHistory()
       expect(store.history[0].content).toBe("Done")
     } finally { jest.useRealTimers() }
   })
@@ -668,8 +671,49 @@ describe("session lifecycle", () => {
     expect(api.Paste).toHaveBeenCalledTimes(1)
     expect(api.Paste).toHaveBeenCalledWith(ctx, { type: "text", text: "hello" })
     expect(jest.mocked(view.hide).mock.invocationCallOrder[0]).toBeLessThan(jest.mocked(api.Paste).mock.invocationCallOrder[0])
-    expect(view.close).toHaveBeenCalled()
+    expect(view.hide).toHaveBeenCalledWith({ animate: false })
+    expect(view.close).not.toHaveBeenCalled()
     expect(api.Copy).not.toHaveBeenCalled()
+  })
+  test("slow history writes do not delay paste, but paste still waits for native hide", async () => {
+    const { controller, api, store, view } = setupController()
+    let finishHide!: () => void
+    let finishSave!: () => void
+    jest.mocked(view.hide).mockImplementation(
+      () =>
+        new Promise(resolve => {
+          finishHide = resolve
+        })
+    )
+    jest.mocked(api.SetSetting).mockImplementation(
+      () =>
+        new Promise(resolve => {
+          finishSave = () => resolve({ Success: true, ErrMsg: "" })
+        })
+    )
+    await controller.start(defaultAction)
+    const stopping = controller.stop()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(api.SetSetting).toHaveBeenCalled()
+    expect(api.Paste).not.toHaveBeenCalled()
+    finishHide()
+    await stopping
+    expect(api.Paste).toHaveBeenCalledTimes(1)
+    expect(store.history).toHaveLength(0)
+    finishSave()
+    await store.flushHistory()
+    expect(store.history[0].content).toBe("hello")
+  })
+  test("failed history persistence does not cancel output or dispose the recognizer", async () => {
+    const { controller, api, engine, store } = setupController()
+    jest.mocked(api.SetSetting).mockRejectedValue(new Error("history unavailable"))
+    await controller.start(defaultAction)
+    await controller.stop()
+    await store.flushHistory()
+    expect(api.Paste).toHaveBeenCalledTimes(1)
+    expect(engine.dispose).not.toHaveBeenCalled()
+    expect(store.history).toEqual([])
+    expect(api.Log).toHaveBeenCalledWith(ctx, "Warning", "Could not save dictation history")
   })
   test("does not paste an empty recording", async () => {
     const { controller, engine, api, view } = setupController()
@@ -703,10 +747,74 @@ describe("session lifecycle", () => {
     expect(store.history[0].content).toBe("hello")
     expect(view.close).not.toHaveBeenCalled()
   })
+  test("opens the microphone while checking playback and keeps pre-roll if nothing is playing", async () => {
+    const { controller, engine, store, api } = setupController()
+    store.settings.duckVolume = "true"
+    store.settings.inputDevice = "chosen"
+    let finishStatus!: () => void
+    jest.mocked(api.InvokePluginTool).mockImplementation(
+      () =>
+        new Promise(resolve => {
+          finishStatus = () => resolve({ Output: { status: "none" } })
+        })
+    )
+    const hotkeyTime = Date.now() - 50
+    const starting = controller.start(defaultAction, { hotkeyTime })
+    await new Promise(resolve => setImmediate(resolve))
+    expect(engine.warmMicrophone).toHaveBeenCalledWith("chosen", true)
+    expect(engine.start).not.toHaveBeenCalled()
+    finishStatus()
+    await starting
+    expect(jest.mocked(engine.start).mock.calls[0].slice(3, 6)).toEqual([hotkeyTime, true, true])
+    await controller.cancel()
+  })
+  test("a failed microphone open restores media even if pause is still in flight", async () => {
+    const { controller, store, engine, api } = setupController()
+    store.settings.duckVolume = "true"
+    let rejectOpen!: (error: Error) => void
+    let finishPause!: () => void
+    jest.mocked(engine.warmMicrophone).mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectOpen = reject
+        })
+    )
+    jest.mocked(api.InvokePluginTool).mockImplementation(async (_ctx, option) => {
+      if (option.Name === "pause")
+        await new Promise<void>(resolve => {
+          finishPause = resolve
+        })
+      return { Output: { status: "playing" } }
+    })
+    const starting = controller.start(defaultAction)
+    await new Promise(resolve => setImmediate(resolve))
+    rejectOpen(new Error("MICROPHONE_UNAVAILABLE: device lost"))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(engine.dispose).toHaveBeenCalled()
+    finishPause()
+    await starting
+    expect(engine.start).not.toHaveBeenCalled()
+    expect(jest.mocked(api.InvokePluginTool).mock.calls.map(([, option]) => option.Name)).toEqual(["get_status", "pause", "play"])
+    expect(controller.state).toBe("idle")
+  })
+  test("does not retain pre-roll or keep the stream open when microphone standby is off", async () => {
+    const { controller, engine, store, api } = setupController()
+    store.settings.duckVolume = "true"
+    store.settings.keepMicrophoneReady = "false"
+    jest.mocked(api.InvokePluginTool).mockResolvedValue({ Output: { status: "paused" } })
+    await controller.start(defaultAction)
+    expect(jest.mocked(engine.start).mock.calls[0].slice(4, 6)).toEqual([false, false])
+    await controller.stop()
+    expect(engine.stopCapture).toHaveBeenCalledWith(false)
+  })
   test("pauses playing media during capture and resumes before recognition finishes", async () => {
     const { controller, engine, store, api } = setupController()
     store.settings.duckVolume = "true"
-    await controller.start(defaultAction)
+    const hotkeyTime = Date.now() - 100
+    await controller.start(defaultAction, { hotkeyTime })
+    const args = jest.mocked(engine.start).mock.calls[0]
+    expect(args[3]).toBeGreaterThan(hotkeyTime)
+    expect(args[4]).toBe(false)
     expect(jest.mocked(api.InvokePluginTool).mock.calls.map(([, option]) => option.Name)).toEqual(["get_status", "pause"])
     expect(jest.mocked(api.InvokePluginTool).mock.invocationCallOrder[1]).toBeLessThan(jest.mocked(engine.start).mock.invocationCallOrder[0])
     await controller.stop()
@@ -753,6 +861,7 @@ describe("session lifecycle", () => {
     jest.mocked(api.InvokePluginTool).mockRejectedValue(new Error("unavailable"))
     await controller.start(defaultAction)
     expect(engine.start).toHaveBeenCalledTimes(1)
+    expect(jest.mocked(engine.start).mock.calls[0][4]).toBe(false)
     await controller.cancel()
     expect(api.Log).toHaveBeenCalled()
   })

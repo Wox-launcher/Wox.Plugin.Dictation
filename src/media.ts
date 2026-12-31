@@ -14,16 +14,23 @@ export class MediaPause {
     return this.queue
   }
 
-  pause(signal: AbortSignal): Promise<void> {
-    return this.run(async () => {
+  // Only replay pre-roll when the player confirms there was no media to capture.
+  async pause(signal: AbortSignal): Promise<boolean> {
+    let allowPreRoll = false
+    await this.run(async () => {
       if (signal.aborted) return
       const status = await this.api.InvokePluginTool(this.ctx, { PluginId: mediaPlayerId, Name: "get_status" })
       if (status.Error) throw new Error(status.Error.Message)
-      if (status.Output?.status !== "playing" || signal.aborted) return
+      const state = status.Output?.status
+      if (state !== "playing" || signal.aborted) {
+        allowPreRoll = state === "paused" || state === "stopped" || state === "none"
+        return
+      }
       const result = await this.api.InvokePluginTool(this.ctx, { PluginId: mediaPlayerId, Name: "pause" })
       if (result.Error) throw new Error(result.Error.Message)
       this.paused = true
     })
+    return allowPreRoll
   }
 
   resume(): Promise<void> {

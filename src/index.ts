@@ -199,7 +199,7 @@ export const plugin: Plugin = {
       await controller.cancel()
       controller.cancelWarmup()
       engine.dispose("plugin unload")
-      await view.destroy()
+      await Promise.all([view.destroy(), store.flushHistory()])
     })
     await api.OnSettingChanged(ctx, async (_context, key, value) => {
       try {

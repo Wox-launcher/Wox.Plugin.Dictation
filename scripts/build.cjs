@@ -5,7 +5,7 @@ const ncc = require("@vercel/ncc")
 // Only JavaScript and authored resources enter dist; all native assets download at runtime.
 async function build() {
   await mkdir("dist", { recursive: true })
-  for (const name of ["index", "engine-worker"]) {
+  for (const name of ["index", "engine-worker", "tinyasr-worker"]) {
     const { code, assets } = await ncc(resolve(`src/${name}.ts`), { minify: false })
     await writeFile(`dist/${name}.js`, code)
     for (const [path, asset] of Object.entries(assets)) {

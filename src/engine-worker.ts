@@ -1,3 +1,7 @@
+import { CaptureTail } from "./capture-tail"
+import { once } from "node:events"
+import { setTimeout as delay } from "node:timers/promises"
+import { Worker } from "node:worker_threads"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { availableParallelism } from "node:os"
@@ -59,7 +63,20 @@ interface Sherpa {
 interface Request {
   id: number
   method: string
-  option: { modelPath?: string; kind?: string; deviceId?: string; path?: string; playSound?: boolean; sound?: "start" | "stop"; startedAt?: number; preRoll?: boolean; keepMicrophoneReady?: boolean; traceId?: string; traceStartedAt?: number }
+  option: {
+    retry?: boolean
+    modelPath?: string
+    kind?: string
+    deviceId?: string
+    path?: string
+    playSound?: boolean
+    sound?: "start" | "stop"
+    startedAt?: number
+    preRoll?: boolean
+    keepMicrophoneReady?: boolean
+    traceId?: string
+    traceStartedAt?: number
+  }
   receivedAt?: number
 }
 const requireRuntime = createRequire(join(process.env.DICTATION_RUNTIME!, "entry.js"))
@@ -77,6 +94,8 @@ let recentAudio: { samples: Float32Array; end: number }[] = []
 let recentSamples = 0
 let captureStopped = false
 let recognizer: Recognizer | undefined
+let tiny: Worker | undefined
+let inPause = false
 let modelKey = ""
 let vad: Vad | undefined
 let pending = new Float32Array(0)
@@ -84,6 +103,8 @@ let transcript: string[] = []
 let decoding = Promise.resolve()
 let fatalError: Error | undefined
 let sampleCount = 0
+let activity = new CaptureTail()
+let tailWait: AbortController | undefined
 let levelTime = 0
 let playSound = false
 let captureGap = false
@@ -138,9 +159,22 @@ function accept(samples: Float32Array): void {
     emit("limit", null)
     return
   }
+  const rms = activity.observe(samples)
   if (Date.now() - levelTime > 80) {
     levelTime = Date.now()
-    emit("level", Math.min(1, Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / Math.max(1, samples.length)) * 8))
+    emit("level", Math.min(1, rms * 8))
+  }
+  if (!vad && fatalError) return
+  // TinyASR needs continuous 16 kHz audio, including pauses, for its own VAD and sentence boundaries.
+  if (tiny) {
+    if (!samples.length) return
+    tiny.postMessage(samples)
+    if (recording && !tailWait && !captureGap) {
+      const paused = activity.hasPause(180)
+      if (paused && !inPause) tiny.postMessage("pause")
+      inPause = paused
+    }
+    return
   }
   const data = new Float32Array(pending.length + samples.length)
   data.set(pending)
@@ -151,23 +185,63 @@ function accept(samples: Float32Array): void {
   drain()
 }
 
+interface TinyAsrResult {
+  text: string
+  finishMs: number
+  segments: number
+  nativeCommits: number
+  tailAudioMs: number
+}
+
+// Each worker owns one model. Only finish/cancel reply after startup, in the same order as the audio.
+async function loadTinyAsr(modelPath: string): Promise<Worker> {
+  const worker = new Worker(join(__dirname, "tinyasr-worker.js"), { workerData: modelPath })
+  await once(worker, "message")
+  worker.on("message", (message: { partial: string } | { segment: number; audioMs: number; finishMs: number } | TinyAsrResult) => {
+    if ("partial" in message) emit("partial", message.partial)
+    else if ("segment" in message) timing(pipelineTrace, "asr_segment_completed", `kind=tinyAsr segment=${message.segment} audioMs=${message.audioMs} finishMs=${message.finishMs}`)
+    else worker.emit("result", message)
+  })
+  worker.on("error", error => {
+    if (tiny !== worker) return
+    tiny = undefined
+    fatalError = error
+    emit("error", String(error))
+  })
+  return worker
+}
+
+// The engine serializes control requests, so only one final result can be pending.
+async function endTinyAsr(worker: Worker, command: "finish" | "cancel"): Promise<TinyAsrResult> {
+  worker.postMessage(command)
+  const [result] = await once(worker, "result")
+  return result
+}
+
 async function load(option: Request["option"]): Promise<void> {
   const key = `${option.kind}:${option.modelPath}`
-  if (recognizer && key === modelKey) {
+  if ((recognizer || tiny) && key === modelKey) {
     emit("diagnostic", "worker model cache hit")
     return
   }
   const started = Date.now()
   emit("diagnostic", `worker model load started kind=${option.kind}`)
-  const file = (name: string) => join(option.modelPath!, name)
-  const modelConfig =
-    option.kind === "qwen3Asr"
-      ? { qwen3Asr: { convFrontend: file("conv_frontend.onnx"), encoder: file("encoder.int8.onnx"), decoder: file("decoder.int8.onnx"), tokenizer: file("tokenizer") }, tokens: "" }
-      : { senseVoice: { model: file("model.int8.onnx"), useInverseTextNormalization: 1 }, tokens: file("tokens.txt") }
-  recognizer = await sherpa.OfflineRecognizer.createAsync({
-    featConfig: { sampleRate: 16000, featureDim: 80 },
-    modelConfig: { ...modelConfig, numThreads: Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2))), provider: "cpu", debug: 0 }
-  })
+  if (tiny) await tiny.terminate()
+  tiny = undefined
+  recognizer = undefined
+  if (option.kind === "tinyAsr") {
+    tiny = await loadTinyAsr(option.modelPath!)
+  } else {
+    const file = (name: string) => join(option.modelPath!, name)
+    const modelConfig =
+      option.kind === "qwen3Asr"
+        ? { qwen3Asr: { convFrontend: file("conv_frontend.onnx"), encoder: file("encoder.int8.onnx"), decoder: file("decoder.int8.onnx"), tokenizer: file("tokenizer") }, tokens: "" }
+        : { senseVoice: { model: file("model.int8.onnx"), useInverseTextNormalization: 1 }, tokens: file("tokens.txt") }
+    recognizer = await sherpa.OfflineRecognizer.createAsync({
+      featConfig: { sampleRate: 16000, featureDim: 80 },
+      modelConfig: { ...modelConfig, numThreads: Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2))), provider: "cpu", debug: 0 }
+    })
+  }
   modelKey = key
   emit("diagnostic", `worker model load completed elapsedMs=${Date.now() - started}`)
 }
@@ -179,8 +253,15 @@ function resetPipeline(option: Request["option"]): void {
   fatalError = undefined
   captureGap = false
   sampleCount = 0
+  activity = new CaptureTail()
   segmentCount = 0
   levelTime = 0
+  if (tiny) {
+    vad = undefined
+    inPause = false
+    tiny.postMessage(option.path ? "start-file" : "start")
+    return
+  }
   vad = new sherpa.Vad(
     {
       sileroVad: { model: join(option.modelPath!, "silero_vad.onnx"), threshold: 0.35, minSpeechDuration: 0.15, minSilenceDuration: 0.5, maxSpeechDuration: 20, windowSize: 512 },
@@ -196,6 +277,20 @@ function resetPipeline(option: Request["option"]): void {
 async function finishPipeline(): Promise<{ text: string }> {
   const startedAt = Date.now(), trace = pipelineTrace
   timing(trace, "asr_flush_started")
+  if (tiny) {
+    const requested = performance.now()
+    const { text, finishMs, segments, nativeCommits, tailAudioMs } = await endTinyAsr(tiny, "finish")
+    const waitMs = Math.round(performance.now() - requested)
+    // The remainder includes queued PCM pushes and the worker round trip.
+    timing(
+      trace,
+      "asr_flush_completed",
+      `waitMs=${waitMs} kind=tinyAsr queueMs=${Math.max(0, waitMs - finishMs)} finishMs=${finishMs} segments=${segments} nativeCommits=${nativeCommits} tailAudioMs=${tailAudioMs}`
+    )
+    if (fatalError) throw fatalError
+    return { text }
+  }
+  if (!vad && fatalError) throw fatalError
   if (pending.length) {
     const tail = new Float32Array(512)
     tail.set(pending)
@@ -411,6 +506,46 @@ function sound(name: "start" | "stop", trace?: { id: string; startedAt: number }
   })
 }
 
+// Count captured silence across release. Never infer it from the time spent waiting for the device.
+async function captureTail(): Promise<void> {
+  const fullMs = 250
+  const requiredQuietMs = 120
+  const started = Date.now()
+  const count = sampleCount
+  let status = activity.check()
+  const quietMs = status.quietMs
+  const healthy = activity.heardSound && !captureGap && !inputError && started - lastInputAt < 80
+  let targetMs = quietMs >= 200 ? 40 : Math.max(80, requiredQuietMs - quietMs)
+  if (!healthy) targetMs = fullMs
+  tailWait = new AbortController()
+  const { signal } = tailWait
+  try {
+    for (;;) {
+      await delay(Math.max(0, targetMs - (Date.now() - started)), undefined, { signal })
+      status = activity.check()
+      if (targetMs === fullMs) break
+      // A short tail requires at least 20 ms of new PCM and a device that is still delivering callbacks.
+      if (captureGap || inputError || status.resumed || sampleCount - count < 320 || Date.now() - lastInputAt >= 80) {
+        targetMs = fullMs
+        continue
+      }
+      if (quietMs >= 60 && status.quietMs >= quietMs) break
+      if (status.quietMs >= requiredQuietMs) break
+      // The last word was still audible at release. Recheck once enough new silence could have arrived.
+      targetMs = Math.min(fullMs, targetMs + requiredQuietMs - status.quietMs)
+    }
+    timing(
+      recordingTrace,
+      "capture_tail_completed",
+      `quietMs=${quietMs} targetMs=${targetMs} waitMs=${Date.now() - started} endQuietMs=${status.quietMs} threshold=${status.threshold.toFixed(4)} resumed=${status.resumed}`
+    )
+  } catch (error) {
+    if (!signal.aborted) throw error
+  } finally {
+    tailWait = undefined
+  }
+}
+
 async function handle(request: Request): Promise<unknown> {
   const { method, option } = request
   if (method === "status") return { version: sherpa.version }
@@ -425,16 +560,16 @@ async function handle(request: Request): Promise<unknown> {
   }
   if (method === "warm-microphone") {
     if (recording) throw new Error("Already recording")
-    await openMicrophone(option.deviceId)
+    await openMicrophone(option.deviceId, option.retry)
     return {}
   }
-  if (method === "decode") {
+  if (method === "decode" && option.kind !== "tinyAsr") {
     await load(option)
     const stream = recognizer!.createStream()
     stream.acceptWaveform(sherpa.readWave(option.path!))
     return recognizer!.decodeAsync(stream)
   }
-  if (method === "decode-vad") {
+  if (method === "decode-vad" || method === "decode") {
     await load(option)
     pipelineTrace = undefined
     resetPipeline(option)
@@ -478,6 +613,7 @@ async function handle(request: Request): Promise<unknown> {
   }
   if (method === "stop-capture") {
     if (!recording) throw new Error("Not recording")
+    await captureTail()
     recording = false
     recordingTrace = undefined
     if (option.keepMicrophoneReady === false) keepMicrophoneReady = false
@@ -492,6 +628,7 @@ async function handle(request: Request): Promise<unknown> {
     if (option.keepMicrophoneReady === false) keepMicrophoneReady = false
     if (!keepMicrophoneReady && audio) { await audio.close(); audio = undefined; recentAudio = []; recentSamples = 0 }
     captureStopped = false
+    if (tiny) await endTinyAsr(tiny, "cancel")
     await decoding
     transcript = []
     pending = new Float32Array(0)
@@ -519,6 +656,8 @@ async function handle(request: Request): Promise<unknown> {
 let commands = Promise.resolve()
 process.on("message", (request: Request) => {
   request.receivedAt = Date.now()
+  // Wake a pending stop immediately, then let the normal command queue dispose the recording in order.
+  if (request.method === "cancel") tailWait?.abort()
   commands = commands.then(async () => {
     try {
       process.send?.({ id: request.id, result: await handle(request) })

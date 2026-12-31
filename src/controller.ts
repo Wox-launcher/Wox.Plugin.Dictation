@@ -239,11 +239,27 @@ export class Controller {
       this.timing(trace, "engine_prepared")
       signal.throwIfAborted()
       if (this.engine.isModelLoaded(model)) progress("Preparing microphone…")
-      if (this.store.settings.duckVolume === "true") await this.media.pause(signal)
-      this.timing(trace, "media_ready", `pauseEnabled=${this.store.settings.duckVolume === "true"}`)
+      const deviceId = this.store.settings.inputDevice || ""
+      const pauseEnabled = this.store.settings.duckVolume === "true"
+      let allowPreRoll = true
+      if (pauseEnabled) {
+        // Open the stream during the media lookup, but only feed safe buffered samples into the recognizer.
+        const [canReplay] = await Promise.all([
+          this.media.pause(signal).then(canReplay => {
+            this.timing(trace, "media_ready", `pauseEnabled=true allowPreRoll=${canReplay}`)
+            return canReplay
+          }),
+          this.engine.warmMicrophone(deviceId, true).then(() => this.timing(trace, "input_prepared"))
+        ])
+        allowPreRoll = canReplay
+      } else {
+        this.timing(trace, "media_ready", "pauseEnabled=false")
+      }
       signal.throwIfAborted()
+      const keepMic = this.store.settings.keepMicrophoneReady !== "false"
+      const captureFrom = allowPreRoll ? hotkeyTime || startedAt : Date.now()
       this.timing(trace, "engine_start_requested")
-      await this.engine.start(model, this.store.settings.inputDevice || "", this.store.settings.playSound === "true", hotkeyTime || startedAt, this.store.settings.duckVolume !== "true", this.store.settings.keepMicrophoneReady !== "false", trace.id, trace.startedAt)
+      await this.engine.start(model, deviceId, this.store.settings.playSound === "true", captureFrom, allowPreRoll && keepMic, keepMic, trace.id, trace.startedAt)
       signal.throwIfAborted()
       this.timing(trace, "recording_started")
       void this.api.Log(this.ctx, "Info", `[Dictation] Microphone started in ${Date.now() - startedAt}ms`).catch(() => {})
@@ -299,15 +315,13 @@ export class Controller {
       if (processingActive && !signal.aborted && this.operation === operation) void this.fail(error).catch(() => {})
     }
     try {
-      await new Promise(resolve => setTimeout(resolve, 250))
+      await this.engine.stopCapture(this.store.settings.keepMicrophoneReady !== "false")
       signal.throwIfAborted()
       processingTimer = setTimeout(() => {
         if (!processingActive || signal.aborted || this.operation !== operation) return
         processingVisible = true
         void publishProcessing().catch(reportProcessingError)
       }, processingIndicatorDelay)
-      await this.engine.stopCapture(this.store.settings.keepMicrophoneReady !== "false")
-      signal.throwIfAborted()
       if (this.captureStopping === operation) this.captureStopping = undefined
       if (trace) this.timing(trace, "capture_stopped")
       void this.engine.feedback("stop", trace?.id, trace?.startedAt).catch(() => {})
@@ -368,23 +382,21 @@ export class Controller {
         } catch (error) {
           if (trace) this.timing(trace, "action_ai_failed", `aborted=${signal.aborted}`)
           signal.throwIfAborted()
-          await this.store.addHistory(original, original)
+          void this.saveHistory(original, original, trace)
           throw error
         }
       }
       signal.throwIfAborted()
       if (!text.trim()) throw new Error("The action returned no text")
       this.text = text
-      if (trace) this.timing(trace, "history_save_started")
-      await this.store.addHistory(text, original)
-      if (trace) this.timing(trace, "history_save_completed")
-      signal.throwIfAborted()
+      void this.saveHistory(text, original, trace)
       finishProcessing()
       if (trace) this.timing(trace, "output_ready")
       let inserted = false
       if (action.output === "input") {
         try {
-          await this.view.hide()
+          // Core must restore focus after Hide, but a paste should not wait for the exit animation.
+          await this.view.hide({ animate: false })
           signal.throwIfAborted()
           if (trace) this.timing(trace, "insert_requested")
           const result = await this.api.Paste(this.ctx, { type: "text", text })
@@ -412,14 +424,13 @@ export class Controller {
       this.state = "idle"
       this.operation = undefined
       this.hotkeyActivation = ""
-      if (inserted || fallbackCopied) {
+      if (inserted) return
+      if (fallbackCopied) {
         await this.view.close()
-        if (fallbackCopied) {
-          const key = "plugin_dictation_insert_fallback"
-          const fallback = "Could not insert automatically. Copied to clipboard."
-          const message = await this.api.GetTranslation(this.ctx, key).catch(() => fallback)
-          await this.api.ShowToastMsg(this.ctx, { Message: message || fallback })
-        }
+        const key = "plugin_dictation_insert_fallback"
+        const fallback = "Could not insert automatically. Copied to clipboard."
+        const message = await this.api.GetTranslation(this.ctx, key).catch(() => fallback)
+        await this.api.ShowToastMsg(this.ctx, { Message: message || fallback })
         return
       }
       await this.view.update({
@@ -434,6 +445,18 @@ export class Controller {
     } finally {
       if (this.captureStopping === operation) this.captureStopping = undefined
       finishProcessing()
+    }
+  }
+
+  // Store serializes edits. A late or rejected write must never affect output or the next recording.
+  private async saveHistory(text: string, original: string, trace: typeof this.trace): Promise<void> {
+    if (trace) this.timing(trace, "history_save_started")
+    try {
+      await this.store.addHistory(text, original)
+      if (trace) this.timing(trace, "history_save_completed")
+    } catch {
+      if (trace) this.timing(trace, "history_save_failed")
+      await this.api.Log(this.ctx, "Warning", "Could not save dictation history").catch(() => {})
     }
   }
 

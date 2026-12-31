@@ -1,8 +1,8 @@
 import { fork } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import { compileCaptureWorker } from "../testing/capture-worker"
 
 test("warm microphone replays recent audio and remains open until explicitly released", async () => {
   const root = await mkdtemp(join(tmpdir(), "dictation-warm-"))
@@ -29,9 +29,7 @@ test("warm microphone replays recent audio and remains open until explicitly rel
         }
       };
     `)
-    const source = await readFile(join(process.cwd(), "src/engine-worker.ts"), "utf8")
-    const worker = join(root, "worker.js")
-    await writeFile(worker, ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText)
+    const worker = await compileCaptureWorker(root)
     const child = fork(worker, [], { env: { ...process.env, DICTATION_RUNTIME: root }, stdio: ["ignore", "ignore", "ignore", "ipc"] })
     try {
       type Message = { id?: number; event?: string; error?: string; data?: unknown }

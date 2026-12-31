@@ -1,8 +1,8 @@
 import { fork } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import { compileCaptureWorker } from "../testing/capture-worker"
 
 type Message = { id?: number; event?: string; error?: string; data?: unknown }
 interface CaptureWorker {
@@ -51,6 +51,36 @@ async function withCaptureWorker(run: (worker: CaptureWorker) => Promise<void>):
           if (mode() === 'com') throw new Error('os error -2147417850');
           if (mode() === 'reconnect' && attempts < 3) throw new Error('device not ready');
           if (mode() === 'pulseaudio-only' && host === 'pipewire') throw new Error('device not ready');
+          if (mode().startsWith('tail-')) {
+            // Deliver a known amount of audio immediately before the worker handles stop-capture.
+            const scenario = mode().slice(5);
+            process.once('message', () => {
+              const voice = new Float32Array(320).fill(0.05);
+              if (scenario === 'ending' || scenario === 'restart') {
+                options.onData(voice);
+                setTimeout(() => {
+                  options.onData(new Float32Array(1920));
+                  if (scenario === 'restart') {
+                    options.onData(voice);
+                    options.onData(new Float32Array(1920));
+                  }
+                }, 60);
+                return;
+              }
+              if (scenario === 'noise') {
+                options.onData(new Float32Array(9600).fill(0.05));
+                options.onData(new Float32Array(1600).fill(0.005));
+                setTimeout(() => options.onData(new Float32Array(320).fill(0.005)), 20);
+                return;
+              }
+              if (scenario !== 'muted') options.onData(voice);
+              const quietMs = scenario === 'speech' ? 0 : scenario === 'brief' ? 100 : 300;
+              if (quietMs) options.onData(new Float32Array(quietMs * 16));
+              if (scenario === 'gap') options.onError(Object.assign(new Error('gap'), { code: 'XRUN' }));
+              if (scenario !== 'stall') setTimeout(() => options.onData(scenario === 'resume' ? voice : new Float32Array(320)), 20);
+            });
+            return { close: async () => {} };
+          }
           let failed = false;
           const timer = setInterval(() => {
             if (mode() === 'lost' && !failed) { failed = true; options.onError(new Error('disconnected')); }
@@ -65,9 +95,7 @@ async function withCaptureWorker(run: (worker: CaptureWorker) => Promise<void>):
     for (const host of ["pipewire", "pulseaudio"]) {
       await writeFile(join(modules, "node-cpal", `backend-${host}.js`), `exports.convenience = require('./index.js').backend('${host}');`)
     }
-    const source = await readFile(join(process.cwd(), "src/engine-worker.ts"), "utf8")
-    const worker = join(root, "worker.js")
-    await writeFile(worker, ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText)
+    const worker = await compileCaptureWorker(root)
     const setMode = (mode: string) => writeFile(join(root, "mode"), mode)
     const child = fork(worker, [], { env: { ...process.env, DICTATION_RUNTIME: root }, stdio: ["ignore", "ignore", "ignore", "ipc"] })
     try {
@@ -95,6 +123,32 @@ async function withCaptureWorker(run: (worker: CaptureWorker) => Promise<void>):
     await rm(root, { recursive: true, force: true })
   }
 }
+
+test("shortens the tail only for sustained silence on a healthy stream", async () => {
+  await withCaptureWorker(async ({ request, messages, setMode }) => {
+    let id = 0
+    for (const [scenario, target] of [
+      ["quiet", 40],
+      ["brief", 80],
+      ["noise", 80],
+      ["ending", 120],
+      ["restart", 250],
+      ["muted", 250],
+      ["speech", 250],
+      ["gap", 250],
+      ["stall", 250],
+      ["resume", 250]
+    ] as const) {
+      await setMode("tail-" + scenario)
+      const start = { modelPath: ".", kind: "senseVoice", deviceId: "wireless", traceId: scenario, traceStartedAt: Date.now() }
+      expect((await request(++id, "start", start)).error).toBeUndefined()
+      expect((await request(++id, "stop-capture")).error).toBeUndefined()
+      const tail = messages.find(message => String(message.data).includes(`session=${scenario} stage=capture_tail_completed`))
+      expect(tail?.data).toContain(`targetMs=${target} `)
+      expect((await request(++id, "stop")).error).toBeUndefined()
+    }
+  })
+})
 
 test("retries reconnects, reopens a failed warm stream, and never switches the chosen microphone", async () => {
   await withCaptureWorker(async ({ request, messages, setMode, waitFor }) => {

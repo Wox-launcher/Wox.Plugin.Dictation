@@ -12,7 +12,9 @@ async function main() {
   const child = fork(resolve("dist/engine-worker.js"), [], { env: { ...process.env, DICTATION_RUNTIME: runtime, LD_LIBRARY_PATH: lib, DYLD_LIBRARY_PATH: lib } })
   let id = 0
   const pending = new Map()
+  let partial = ""
   child.on("message", message => {
+    if (message.event === "partial" && message.data) partial = message.data
     const item = pending.get(message.id)
     if (!item) return
     clearTimeout(item.timer)
@@ -43,6 +45,7 @@ async function main() {
   try {
     assert.equal((await request("status")).version, "2.0.1")
     assert.ok(Array.isArray(await request("devices")))
+    let sample
     for (const [name, kind] of [
       ["sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17", "senseVoice"],
       ["sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25", "qwen3Asr"]
@@ -50,12 +53,22 @@ async function main() {
       const modelPath = join(root, "models", name)
       const fixtures = (await readdir(join(modelPath, "test_wavs"))).filter(p => p.endsWith(".wav"))
       assert.ok(fixtures.length)
-      const result = await request("decode-vad", { modelPath, kind, path: join(modelPath, "test_wavs", fixtures[0]) })
+      const path = join(modelPath, "test_wavs", fixtures[0])
+      if (kind === "senseVoice") sample = path
+      const result = await request("decode-vad", { modelPath, kind, path })
       assert.ok(result.text.trim(), "Native transcription must contain speech")
       console.log(`${kind}: ${result.text}`)
     }
+    // TinyASR ships weights only. Reuse the speech sample provisioned with SenseVoice.
+    const modelPath = join(root, "models", "tinyasr-zh-hans-v10")
+    const options = { modelPath, kind: "tinyAsr", path: sample }
+    await request("preload", options)
+    partial = ""
+    const first = await request("decode-vad", options)
+    assert.ok(partial && first.text.trim(), "TinyASR must produce both live and final text")
+    assert.equal((await request("decode-vad", options)).text, first.text, "Reusable model must reset its transcript")
     await assert.rejects(request("unknown"), /Unknown engine method/)
-    console.log("Native engine, device enumeration, both ASR models, protocol errors: PASS")
+    console.log("Native engine, device enumeration, all ASR models, protocol errors: PASS")
   } finally {
     child.kill()
   }

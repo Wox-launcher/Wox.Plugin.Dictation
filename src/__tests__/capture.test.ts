@@ -1,13 +1,12 @@
 import { fork } from "node:child_process"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import { compileCaptureWorker } from "../testing/capture-worker"
 
 test("starting capture starts the input stream and publishes microphone levels", async () => {
   const root = await mkdtemp(join(tmpdir(), "dictation-capture-"))
   const modules = join(root, "node_modules")
-  const worker = join(root, "worker.js")
   try {
     await mkdir(join(modules, "sherpa-onnx-node"), { recursive: true })
     await mkdir(join(modules, "node-cpal"), { recursive: true })
@@ -35,8 +34,7 @@ test("starting capture starts the input stream and publishes microphone levels",
         }
       };
     `)
-    const source = await readFile(join(process.cwd(), "src/engine-worker.ts"), "utf8")
-    await writeFile(worker, ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText)
+    const worker = await compileCaptureWorker(root)
     const child = fork(worker, [], { env: { ...process.env, DICTATION_RUNTIME: root }, stdio: ["ignore", "ignore", "ignore", "ipc"] })
     try {
       const events: string[] = []

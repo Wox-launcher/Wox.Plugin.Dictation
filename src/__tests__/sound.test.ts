@@ -2,7 +2,7 @@ import { fork } from "node:child_process"
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import { compileCaptureWorker } from "../testing/capture-worker"
 
 test("start cue has two audible tones and a short output-device lead", async () => {
   const wave = await readFile(join(process.cwd(), "sounds", "dictation_start.wav"))
@@ -101,10 +101,8 @@ test.each(["pipewire", "pulseaudio", "alsa"])("feedback uses %s when available, 
     for (const backend of ["pipewire", "pulseaudio"]) {
       await writeFile(join(modules, "node-cpal", `backend-${backend}.js`), `exports.convenience = require('./index.js').outputBackend('${backend}');`)
     }
-    const source = await readFile(join(process.cwd(), "src/engine-worker.ts"), "utf8")
-    const worker = join(root, "worker.js")
     const timers = "const originalTimeout = global.setTimeout; global.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms === 300000 ? 400 : ms, ...args);\n"
-    await writeFile(worker, timers + ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText)
+    const worker = await compileCaptureWorker(root, timers)
     const child = fork(worker, [], { env: { ...process.env, DICTATION_RUNTIME: root, DICTATION_TEST_OUTPUT: host }, stdio: ["ignore", "ignore", "ignore", "ipc"] })
     try {
       type Message = { id?: number; event?: string; data?: unknown; error?: string }
