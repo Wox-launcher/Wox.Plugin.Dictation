@@ -17,6 +17,7 @@ test("text selections show enabled custom actions without the built-in dictation
     OnGetDynamicSetting: jest.fn(),
     OnUnload: jest.fn(),
     OnSettingChanged: jest.fn((_ctx, callback) => { changeSetting = callback }),
+    RegisterSettingPage: jest.fn(async () => ({ Success: true })),
     OnHotkey: jest.fn(async () => ({ Success: true })),
     OnDeepLink: jest.fn(),
     RegisterPluginTool: jest.fn(async () => ({}))

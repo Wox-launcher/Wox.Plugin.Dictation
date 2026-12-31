@@ -1,3 +1,5 @@
+import { ModelManager } from "./modelManager"
+import { modelPage, type PageAPI } from "./modelPage"
 import { actionIcons } from "./actionIcons"
 import type { Context, Plugin, PublicAPI, Query, RestoreQueryResultRequest, Result, WoxImage } from "@wox-launcher/wox-plugin"
 import { randomUUID } from "node:crypto"
@@ -9,7 +11,7 @@ import { DictationWindow } from "./window"
 import { Controller, type DictationAPI } from "./controller"
 
 let api: DictationAPI, store: Store, engine: Engine, controller: Controller
-let download: { modelId: string; status: string } | undefined
+let manager: ModelManager
 let visibleModel: { ctx: Context; ids: Map<string, string> } | undefined
 const icon = { ImageType: "relative" as const, ImageData: "images/app.svg" }
 
@@ -81,36 +83,17 @@ function row(ctx: Context, title: string, subtitle: string, work: () => Promise<
 }
 
 async function modelResult(ctx: Context, model: (typeof models)[number], id: string): Promise<Result> {
-  const ready = await engine.downloads.ready(model)
-  const result = row(ctx, model.name,
-    download?.modelId === model.id ? download.status : ready ? "Downloaded • select to use" : `${model.size} MB • download speech model`,
-    async () => {
-      if (await engine.downloads.ready(model)) {
-        if (controller.state !== "idle") throw new Error("Stop dictation before changing models")
-        controller.cancelWarmup()
-        engine.dispose("model selected")
-        await store.set("model", model.id)
-        controller.warmup()
-        await api.RefreshQuery(ctx, { PreserveSelectedIndex: true })
-        return
-      }
-      if (download) throw new Error("A model is already downloading")
-      download = { modelId: model.id, status: "Starting download…" }
-      updateProgress(model.id)
-      void controller.download(model.id, status => {
-        if (download?.modelId !== model.id) return
-        download.status = status
-        updateProgress(model.id)
-      }).then(async () => {
-        download = undefined
-        controller.warmup()
-        await Promise.all(models.map(updateModel))
-      }, async error => {
-        download = undefined
-        await updateModel(model)
-        await api.ShowToastMsg(ctx, { Message: `Model download failed: ${String(error)}` })
-      }).catch(() => {})
-    }, ready ? actionIcons.check : actionIcons.download)
+  const ready = manager.ready(model)
+  const active = manager.selected(model)
+  const transfer = manager.transfer?.model === model ? manager.transfer : undefined
+  const subtitle = transfer ? transfer.cancelling ? "Cancelling…" : transfer.status || "Starting download…"
+    : ready ? "Downloaded • select to use" : manager.errors.get(model.id) || `${model.size} MB • download speech model`
+  const result = row(ctx, model.name, subtitle, async () => {
+    if (transfer) manager.cancel(model)
+    else if (ready) await manager.change(model, "select")
+    else await manager.start(model)
+  }, ready ? actionIcons.check : actionIcons.download)
+  if (transfer) result.Actions![0].Name = "Cancel download"
   result.Id = id
   result.IdentityKey = `model:${model.id}`
   result.Restore = {
@@ -120,26 +103,22 @@ async function modelResult(ctx: Context, model: (typeof models)[number], id: str
   }
   result.Tails = ready && store.settings.model === model.id ? [{ Type: "text", Text: "Selected", TextCategory: "success" }] : []
   result.Actions![0].PreventHideAfterAction = true
-  if (ready) result.Actions!.push({
+  if (ready && (!active || manager.count === 1)) result.Actions!.push({
     Name: "Delete downloaded model",
     Icon: actionIcons.delete,
     PreventHideAfterAction: true,
     Action: guarded(ctx, async () => {
-      if (controller.state !== "idle") throw new Error("Stop dictation first")
-      controller.cancelWarmup()
-      engine.dispose("model deleted")
-      await engine.downloads.removeModel(model)
-      await api.RefreshQuery(ctx, { PreserveSelectedIndex: true })
+      if (manager.count !== 1) return manager.change(model, "delete")
+      await api.UpdateResult(ctx, {
+        Id: id, SubTitle: "Deleting the last model requires another download before dictation can resume.",
+        Actions: [
+          { Name: "Cancel", PreventHideAfterAction: true, Action: guarded(ctx, () => api.RefreshQuery(ctx, { PreserveSelectedIndex: true })) },
+          { Name: "Delete last model", Icon: actionIcons.delete, PreventHideAfterAction: true, Action: guarded(ctx, () => manager.change(model, "delete", true)) }
+        ]
+      })
     })
   })
   return result
-}
-
-function updateProgress(modelId: string): void {
-  const visible = visibleModel
-  const id = visible?.ids.get(modelId)
-  if (visible && id && download?.modelId === modelId)
-    void api.UpdateResult(visible.ctx, { Id: id, SubTitle: download.status }).catch(() => {})
 }
 
 async function updateModel(model: (typeof models)[number]): Promise<void> {
@@ -163,6 +142,25 @@ export const plugin: Plugin = {
     engine = new Engine(new Downloads(await api.GetCacheFolder(ctx)), params.PluginDirectory)
     const view = new DictationWindow(api, ctx)
     controller = new Controller(api, ctx, store, engine, view)
+    manager = new ModelManager(controller, engine, store, progress => {
+      const visible = visibleModel
+      if (!visible) return
+      if (progress) {
+        const id = visible.ids.get(progress.model.id)
+        if (id) void api.UpdateResult(visible.ctx, { Id: id, SubTitle: progress.status }).catch(() => {})
+      } else {
+        void Promise.all(models.map(updateModel)).catch(() => {})
+      }
+    }, async () => {
+      const lease = await api.AcquireKeepAlive(ctx, { Reason: "Downloading a recognition model" })
+      if (!lease.Success) throw new Error(lease.ErrMsg)
+      return async () => {
+        await api.ReleaseKeepAlive(ctx, { LeaseID: lease.LeaseID }).catch(() => {})
+      }
+    })
+    const pageAPI = api as DictationAPI & PageAPI
+    const pageRegistration = await pageAPI.RegisterSettingPage(ctx, { Key: "models", OnOpen: context => modelPage(context, api, manager) })
+    if (!pageRegistration.Success) throw new Error(pageRegistration.ErrMsg || "Unable to register model settings")
     await api.OnGetDynamicSetting(ctx, (async (_context: Context, key: string) => {
       if (key === "inputDevice") {
         let available: Device[] = []
@@ -206,6 +204,7 @@ export const plugin: Plugin = {
     await api.OnSettingChanged(ctx, async (_context, key, value) => {
       try {
         store.changed(key, value)
+        if (key === "model") manager.notify()
         if ((key === "model" || key === "inputDevice" || key === "keepMicrophoneReady") && controller.state === "idle") {
           controller.cancelWarmup()
           engine.dispose(`${key} changed`)
@@ -250,6 +249,7 @@ export const plugin: Plugin = {
     }
     const search = [query.Command, query.Search].filter(Boolean).join(" ").trim()
     if (search === "model") {
+      await manager.refresh()
       const visible = { ctx, ids: new Map(models.map(model => [model.id, randomUUID()])) }
       visibleModel = visible
       return { Results: await Promise.all(models.map(model => modelResult(ctx, model, visible.ids.get(model.id)!))) }
@@ -274,6 +274,7 @@ export const plugin: Plugin = {
       return item ? historyResult(ctx, item) : null
     }
     if (kind === "model" || request.Data?.modelId || request.IdentityKey.startsWith("model:")) {
+      await manager.refresh()
       const modelId = request.Data?.modelId || request.IdentityKey.slice("model:".length)
       const model = models.find(m => m.id === modelId)
       return model ? modelResult(ctx, model, randomUUID()) : null

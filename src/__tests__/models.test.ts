@@ -29,6 +29,9 @@ test("guides first-time users and restores background download progress after ch
   let changed!: (context: Context, key: string, value: string) => Promise<void>
   const api = {
     GetSetting: jest.fn(async () => ""), GetCacheFolder: jest.fn(async () => "cache"),
+    AcquireKeepAlive: jest.fn(async () => ({ Success: true, LeaseID: "test" })),
+    ReleaseKeepAlive: jest.fn(async () => ({ Success: true })),
+    RegisterSettingPage: jest.fn(async () => ({ Success: true })),
     CreateWindow: jest.fn(), OnHotkey: jest.fn(async () => ({ Success: true })), Paste: jest.fn(),
     OnUnload: jest.fn(), OnSettingChanged: jest.fn(async (_ctx, callback) => { changed = callback }),
     OnGetDynamicSetting: jest.fn(async (_ctx, callback) => { dynamic = callback }), OnDeepLink: jest.fn(),
@@ -68,6 +71,7 @@ test("guides first-time users and restores background download progress after ch
   finish()
   await new Promise(resolve => setImmediate(resolve))
   expect(jest.mocked(api.UpdateResult).mock.calls.some(([, result]) => result.Id === returned.Results[0].Id && result.SubTitle === "Downloaded • select to use")).toBe(true)
+  expect(api.ReleaseKeepAlive).toHaveBeenCalledWith(ctx, { LeaseID: "test" })
   const downloaded = (await query("model")).Results[0]
   expect(downloaded.Tails).toEqual([])
   await execute(downloaded.Actions![0] as ExecuteResultAction)

@@ -23,7 +23,14 @@ export type DictationAPI = PublicAPI & {
 }
 
 export class Controller {
-  state: State = "idle"
+  changingModel = false
+  onStateChange?: () => void
+  private currentState: State = "idle"
+  get state(): State { return this.currentState }
+  set state(value: State) {
+    this.currentState = value
+    this.onStateChange?.()
+  }
   private operation?: AbortController
   private downloadOperation?: AbortController
   private cancelTask?: Promise<void>
@@ -75,7 +82,7 @@ export class Controller {
   }
 
   warmup(): void {
-    if (this.warmupTask || this.state !== "idle") return
+    if (this.changingModel || this.warmupTask || this.state !== "idle") return
     const operation = new AbortController()
     const model = models.find(m => m.id === this.store.settings.model) || models[0]
     this.warmupOperation = operation
@@ -144,7 +151,7 @@ export class Controller {
     selection?: string; activationID?: string; hotkeyTime?: number; hotkeyKind?: string
   } = {}): Promise<void> {
     const { selection = "", activationID = "", hotkeyTime, hotkeyKind } = invocation
-    if (this.state !== "idle") throw new Error("Dictation is already busy")
+    if (this.state !== "idle" || this.changingModel) throw new Error("Dictation is already busy")
     if (action.output === "chat") throw new Error("AI Chat output is unavailable. Choose the result window or clipboard instead.")
     if (action.prompt.includes("{wox:selected_text}") && !selection) throw new Error("This action requires a text selection query")
     const model = models.find(m => m.id === this.store.settings.model) || models[0]
